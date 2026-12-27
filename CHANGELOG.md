@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.0-beta.2
+
+- Added **Persist Carried Stash Bags** (`persist_stash_bags`, ON by default): inspects Jason and Lucia's verified GTA VI `1.0.2.1` carried-bag inventory tree (`0xADD53A2D` / slot `0x5E21B84F` -> slot `0x2A0DE6F6`, with fallback for verified bag hashes `0x0F8B3AA4` / `0x8C703474`), persists carried duffel/stash bags and their loot contents to `jason_weapons.toml` / `lucia_weapons.toml`, and restores missing stash bags and bag-loot stacks safely via RAGE9 inventory transactions after crashes/reloads.
+- Added **Persist Carried Stash Bags** toggle to both the in-game VIper menu and the Launcher HTML settings UI, plus live weapon (`w`) & stash bag (`b`) counts in the menu status row.
+
 ## v0.1.0-beta.1
 
 - Initial beta release of **Persistent Weapons** (`viper_persistent_weapons.dll`).

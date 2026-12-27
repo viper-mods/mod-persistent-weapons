@@ -91,6 +91,7 @@ pub struct ModConfig {
     pub auto_restore: bool,
     pub persist_jason: bool,
     pub persist_lucia: bool,
+    pub persist_stash_bags: bool,
     pub restore_ammo: bool,
     pub notify: bool,
     pub debounce_ms: u64,
@@ -103,6 +104,7 @@ impl Default for ModConfig {
             auto_restore: true,
             persist_jason: true,
             persist_lucia: true,
+            persist_stash_bags: true,
             restore_ammo: true,
             notify: true,
             debounce_ms: DEFAULT_DEBOUNCE_MS,
@@ -159,11 +161,69 @@ impl SavedWeapon {
     }
 }
 
-/// Complete persisted loadout for a single protagonist.
+/// One loot item stored inside a carried stash / duffel bag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedBagItem {
+    pub hash: u32,
+    pub count: u32,
+    pub name: String,
+}
+
+impl SavedBagItem {
+    pub fn new(hash: u32, count: u32, name: impl Into<String>) -> Self {
+        Self {
+            hash,
+            count,
+            name: name.into(),
+        }
+    }
+}
+
+/// One carried stash / duffel bag and its loot contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedBag {
+    pub hash: u32,
+    pub name: String,
+    pub items: Vec<SavedBagItem>,
+}
+
+impl SavedBag {
+    pub fn new(hash: u32, name: impl Into<String>) -> Self {
+        Self {
+            hash,
+            name: name.into(),
+            items: Vec::new(),
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        let mut out: Vec<SavedBagItem> = Vec::with_capacity(self.items.len());
+        for it in self.items.drain(..) {
+            if it.hash == 0 || it.count == 0 {
+                continue;
+            }
+            if let Some(existing) = out.iter_mut().find(|e| e.hash == it.hash) {
+                if it.count > existing.count {
+                    existing.count = it.count;
+                }
+                if existing.name.is_empty() && !it.name.is_empty() {
+                    existing.name = it.name;
+                }
+            } else {
+                out.push(it);
+            }
+        }
+        out.sort_unstable_by_key(|i| i.hash);
+        self.items = out;
+    }
+}
+
+/// Complete persisted loadout for a single protagonist (weapons + carried stash bags).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedLoadout {
     pub protagonist: Protagonist,
     pub weapons: Vec<SavedWeapon>,
+    pub stash_bags: Vec<SavedBag>,
 }
 
 impl SavedLoadout {
@@ -171,6 +231,7 @@ impl SavedLoadout {
         Self {
             protagonist,
             weapons: Vec::new(),
+            stash_bags: Vec::new(),
         }
     }
 
@@ -180,12 +241,16 @@ impl SavedLoadout {
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.weapons.is_empty()
+    pub fn bag_len(&self) -> usize {
+        self.stash_bags.len()
     }
 
-    /// Deduplicates by weapon hash (keeping the higher ammo & merged components/name),
-    /// drops unarmed/invalid entries, and sorts canonically by hash.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.weapons.is_empty() && self.stash_bags.is_empty()
+    }
+
+    /// Deduplicates weapons & stash bags, drops unarmed/invalid entries, and sorts canonically.
     pub fn normalize(&mut self) {
         let mut out: Vec<SavedWeapon> = Vec::with_capacity(self.weapons.len());
         for mut w in self.weapons.drain(..) {
@@ -210,20 +275,57 @@ impl SavedLoadout {
         }
         out.sort_unstable_by_key(|w| w.hash);
         self.weapons = out;
+
+        let mut bags_out: Vec<SavedBag> = Vec::with_capacity(self.stash_bags.len());
+        for mut b in self.stash_bags.drain(..) {
+            if b.hash == 0 {
+                continue;
+            }
+            b.normalize();
+            if let Some(existing) = bags_out.iter_mut().find(|e| e.hash == b.hash) {
+                if existing.name.is_empty() && !b.name.is_empty() {
+                    existing.name = b.name;
+                }
+                if !b.items.is_empty() {
+                    existing.items.extend(b.items);
+                    existing.normalize();
+                }
+            } else {
+                bags_out.push(b);
+            }
+        }
+        bags_out.sort_unstable_by_key(|b| b.hash);
+        self.stash_bags = bags_out;
     }
 
-    /// Replaces the saved loadout with an exact snapshot (used by manual "Save Current Loadout Now").
+    /// Replaces the saved weapons with an exact snapshot (used by manual "Save Current Loadout Now").
     /// Returns `true` if the normalized loadout changed.
     pub fn replace_from_snapshot(&mut self, live: &[SavedWeapon]) -> bool {
         let mut next = SavedLoadout {
             protagonist: self.protagonist,
             weapons: live.to_vec(),
+            stash_bags: Vec::new(),
         };
         next.normalize();
         if next.weapons == self.weapons {
             return false;
         }
         self.weapons = next.weapons;
+        true
+    }
+
+    /// Replaces the saved stash bags with an exact snapshot (used by manual "Save Current Loadout Now").
+    pub fn replace_bags_from_snapshot(&mut self, live_bags: &[SavedBag]) -> bool {
+        let mut next = SavedLoadout {
+            protagonist: self.protagonist,
+            weapons: Vec::new(),
+            stash_bags: live_bags.to_vec(),
+        };
+        next.normalize();
+        if next.stash_bags == self.stash_bags {
+            return false;
+        }
+        self.stash_bags = next.stash_bags;
         true
     }
 
@@ -240,6 +342,7 @@ impl SavedLoadout {
         let mut normalized_live = SavedLoadout {
             protagonist: self.protagonist,
             weapons: live.to_vec(),
+            stash_bags: Vec::new(),
         };
         normalized_live.normalize();
         if normalized_live.weapons.is_empty() {
@@ -272,12 +375,52 @@ impl SavedLoadout {
         changed
     }
 
-    /// Clears all saved weapons. Returns `true` if it was non-empty.
+    /// Merges live observed carried stash bags & their loot contents into this saved loadout.
+    ///
+    /// Never wipes saved bags when `live_bags` is empty (protects against mission/cutscene disarms).
+    pub fn merge_bags_from_live(&mut self, live_bags: &[SavedBag]) -> bool {
+        if live_bags.is_empty() {
+            return false;
+        }
+        let mut normalized_live = SavedLoadout {
+            protagonist: self.protagonist,
+            weapons: Vec::new(),
+            stash_bags: live_bags.to_vec(),
+        };
+        normalized_live.normalize();
+        if normalized_live.stash_bags.is_empty() {
+            return false;
+        }
+
+        let mut changed = false;
+        for incoming in normalized_live.stash_bags {
+            if let Some(existing) = self.stash_bags.iter_mut().find(|b| b.hash == incoming.hash) {
+                if existing.name.is_empty() && !incoming.name.is_empty() {
+                    existing.name = incoming.name;
+                    changed = true;
+                }
+                if !incoming.items.is_empty() && existing.items != incoming.items {
+                    existing.items = incoming.items;
+                    changed = true;
+                }
+            } else {
+                self.stash_bags.push(incoming);
+                changed = true;
+            }
+        }
+        if changed {
+            self.stash_bags.sort_unstable_by_key(|b| b.hash);
+        }
+        changed
+    }
+
+    /// Clears all saved weapons and stash bags. Returns `true` if anything was cleared.
     pub fn clear(&mut self) -> bool {
-        if self.weapons.is_empty() {
+        if self.weapons.is_empty() && self.stash_bags.is_empty() {
             return false;
         }
         self.weapons.clear();
+        self.stash_bags.clear();
         true
     }
 }
@@ -411,6 +554,56 @@ pub fn compute_restore_diff(
     diff
 }
 
+/// Computed restore plan for carried stash bags and their loot contents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BagRestoreDiff {
+    /// Stash bags present in the saved loadout that are missing from the live inventory.
+    pub missing_bags: Vec<SavedBag>,
+    /// Loot items `(item_hash, delta_count)` that need to be topped up inside the bag.
+    pub missing_loot: Vec<(u32, u32)>,
+}
+
+impl BagRestoreDiff {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.missing_bags.is_empty() && self.missing_loot.is_empty()
+    }
+}
+
+/// Computes which stash bags and bag-loot item deltas need to be restored.
+///
+/// Never removes bags or reduces existing loot quantities.
+pub fn compute_bag_restore_diff(saved: &SavedLoadout, live_bags: &[SavedBag]) -> BagRestoreDiff {
+    let mut diff = BagRestoreDiff::default();
+    for sb in &saved.stash_bags {
+        if sb.hash == 0 {
+            continue;
+        }
+        let live_bag = live_bags.iter().find(|lb| lb.hash == sb.hash);
+        if live_bag.is_none() {
+            diff.missing_bags.push(sb.clone());
+        }
+        for saved_item in &sb.items {
+            if saved_item.hash == 0 || saved_item.count == 0 {
+                continue;
+            }
+            let live_count = live_bag
+                .and_then(|lb| lb.items.iter().find(|li| li.hash == saved_item.hash))
+                .map(|li| li.count)
+                .unwrap_or(0);
+            if saved_item.count > live_count {
+                let delta = saved_item.count - live_count;
+                if let Some(existing) = diff.missing_loot.iter_mut().find(|(h, _)| *h == saved_item.hash) {
+                    existing.1 = existing.1.max(delta);
+                } else {
+                    diff.missing_loot.push((saved_item.hash, delta));
+                }
+            }
+        }
+    }
+    diff
+}
+
 // --- Clean TOML Serialization & Deserialization (zero external dependencies) ---
 
 fn escape_toml_str(s: &str) -> String {
@@ -520,15 +713,65 @@ pub fn serialize_loadout_toml(loadout: &SavedLoadout) -> String {
             out.push_str("]\n");
         }
     }
+    for b in &loadout.stash_bags {
+        if b.hash == 0 {
+            continue;
+        }
+        out.push('\n');
+        out.push_str("[[stash_bag]]\n");
+        out.push_str(&format!("hash = \"0x{:08X}\"\n", b.hash));
+        if !b.name.is_empty() {
+            out.push_str(&format!("name = \"{}\"\n", escape_toml_str(&b.name)));
+        }
+        for item in &b.items {
+            if item.hash == 0 || item.count == 0 {
+                continue;
+            }
+            out.push('\n');
+            out.push_str("[[stash_bag_item]]\n");
+            out.push_str(&format!("bag = \"0x{:08X}\"\n", b.hash));
+            out.push_str(&format!("hash = \"0x{:08X}\"\n", item.hash));
+            out.push_str(&format!("count = {}\n", item.count));
+            if !item.name.is_empty() {
+                out.push_str(&format!("name = \"{}\"\n", escape_toml_str(&item.name)));
+            }
+        }
+    }
     out
 }
 
 /// Parses a protagonist's TOML loadout file. Resilient to comments, blank lines,
 /// unknown keys, and minor formatting edits; always returns a normalized loadout.
 pub fn parse_loadout_toml(fallback_protagonist: Protagonist, text: &str) -> SavedLoadout {
+    enum Section {
+        Root,
+        Weapon(SavedWeapon),
+        StashBag(SavedBag),
+        StashBagItem { bag_hash: u32, item: SavedBagItem },
+        Other,
+    }
+
     let mut protagonist = fallback_protagonist;
     let mut weapons: Vec<SavedWeapon> = Vec::new();
-    let mut current: Option<SavedWeapon> = None;
+    let mut stash_bags: Vec<SavedBag> = Vec::new();
+    let mut pending_bag_items: Vec<(u32, SavedBagItem)> = Vec::new();
+    let mut section = Section::Root;
+
+    let flush_section = |sec: Section,
+                         weapons: &mut Vec<SavedWeapon>,
+                         stash_bags: &mut Vec<SavedBag>,
+                         pending_bag_items: &mut Vec<(u32, SavedBagItem)>| {
+        match sec {
+            Section::Weapon(w) if is_persistable_weapon(w.hash) => weapons.push(w),
+            Section::StashBag(b) if b.hash != 0 => stash_bags.push(b),
+            Section::StashBagItem { bag_hash, item }
+                if bag_hash != 0 && item.hash != 0 && item.count > 0 =>
+            {
+                pending_bag_items.push((bag_hash, item));
+            }
+            _ => {}
+        }
+    };
 
     for raw_line in text.lines() {
         let line = strip_comment(raw_line).trim();
@@ -536,21 +779,35 @@ pub fn parse_loadout_toml(fallback_protagonist: Protagonist, text: &str) -> Save
             continue;
         }
         if line == "[[weapon]]" {
-            if let Some(w) = current.take() {
-                if is_persistable_weapon(w.hash) {
-                    weapons.push(w);
-                }
-            }
-            current = Some(SavedWeapon::new(0, 0, String::new()));
+            let prev = core::mem::replace(
+                &mut section,
+                Section::Weapon(SavedWeapon::new(0, 0, String::new())),
+            );
+            flush_section(prev, &mut weapons, &mut stash_bags, &mut pending_bag_items);
+            continue;
+        }
+        if line == "[[stash_bag]]" {
+            let prev = core::mem::replace(
+                &mut section,
+                Section::StashBag(SavedBag::new(0, String::new())),
+            );
+            flush_section(prev, &mut weapons, &mut stash_bags, &mut pending_bag_items);
+            continue;
+        }
+        if line == "[[stash_bag_item]]" {
+            let prev = core::mem::replace(
+                &mut section,
+                Section::StashBagItem {
+                    bag_hash: 0,
+                    item: SavedBagItem::new(0, 0, String::new()),
+                },
+            );
+            flush_section(prev, &mut weapons, &mut stash_bags, &mut pending_bag_items);
             continue;
         }
         if line.starts_with('[') {
-            // Unknown section header; close any open weapon block.
-            if let Some(w) = current.take() {
-                if is_persistable_weapon(w.hash) {
-                    weapons.push(w);
-                }
-            }
+            let prev = core::mem::replace(&mut section, Section::Other);
+            flush_section(prev, &mut weapons, &mut stash_bags, &mut pending_bag_items);
             continue;
         }
         let Some((key, val)) = line.split_once('=') else {
@@ -559,8 +816,16 @@ pub fn parse_loadout_toml(fallback_protagonist: Protagonist, text: &str) -> Save
         let key = key.trim();
         let val = val.trim();
 
-        if let Some(w) = current.as_mut() {
-            match key {
+        match &mut section {
+            Section::Root => {
+                if key == "protagonist" {
+                    let slug = unescape_toml_str(val);
+                    if let Some(p) = Protagonist::from_slug(&slug) {
+                        protagonist = p;
+                    }
+                }
+            }
+            Section::Weapon(w) => match key {
                 "hash" => {
                     if let Some(h) = parse_u32_hex_or_dec(val) {
                         w.hash = h;
@@ -571,31 +836,58 @@ pub fn parse_loadout_toml(fallback_protagonist: Protagonist, text: &str) -> Save
                         w.ammo = a;
                     }
                 }
-                "name" => {
-                    w.name = unescape_toml_str(val);
-                }
-                "components" => {
-                    w.components = parse_u32_array(val);
-                }
+                "name" => w.name = unescape_toml_str(val),
+                "components" => w.components = parse_u32_array(val),
                 _ => {}
-            }
-        } else if key == "protagonist" {
-            let slug = unescape_toml_str(val);
-            if let Some(p) = Protagonist::from_slug(&slug) {
-                protagonist = p;
-            }
+            },
+            Section::StashBag(b) => match key {
+                "hash" => {
+                    if let Some(h) = parse_u32_hex_or_dec(val) {
+                        b.hash = h;
+                    }
+                }
+                "name" => b.name = unescape_toml_str(val),
+                _ => {}
+            },
+            Section::StashBagItem { bag_hash, item } => match key {
+                "bag" => {
+                    if let Some(h) = parse_u32_hex_or_dec(val) {
+                        *bag_hash = h;
+                    }
+                }
+                "hash" => {
+                    if let Some(h) = parse_u32_hex_or_dec(val) {
+                        item.hash = h;
+                    }
+                }
+                "count" => {
+                    if let Some(c) = parse_u32_hex_or_dec(val) {
+                        item.count = c;
+                    }
+                }
+                "name" => item.name = unescape_toml_str(val),
+                _ => {}
+            },
+            Section::Other => {}
         }
     }
 
-    if let Some(w) = current.take() {
-        if is_persistable_weapon(w.hash) {
-            weapons.push(w);
+    flush_section(section, &mut weapons, &mut stash_bags, &mut pending_bag_items);
+
+    for (bag_hash, item) in pending_bag_items {
+        if let Some(bag) = stash_bags.iter_mut().find(|b| b.hash == bag_hash) {
+            bag.items.push(item);
+        } else {
+            let mut bag = SavedBag::new(bag_hash, String::new());
+            bag.items.push(item);
+            stash_bags.push(bag);
         }
     }
 
     let mut loadout = SavedLoadout {
         protagonist,
         weapons,
+        stash_bags,
     };
     loadout.normalize();
     loadout
@@ -796,6 +1088,7 @@ mod tests {
             auto_restore: true,
             persist_jason: true,
             persist_lucia: false,
+            persist_stash_bags: true,
             restore_ammo: true,
             notify: true,
             debounce_ms: 10,
@@ -811,5 +1104,50 @@ mod tests {
 
         let saved = SavedLoadout::empty(Protagonist::Jason);
         assert!(compute_restore_diff(&saved, &[], true).is_empty());
+        assert!(compute_bag_restore_diff(&saved, &[]).is_empty());
+    }
+
+    #[test]
+    fn stash_bag_toml_roundtrip_merge_and_restore_diff() {
+        let mut loadout = SavedLoadout::empty(Protagonist::Jason);
+        let mut bag = SavedBag::new(0x0F8B_3AA4, "Duffel Bag");
+        bag.items = vec![
+            SavedBagItem::new(0x961E_DE90, 7, "Jewelry"),
+            SavedBagItem::new(0xF0C2_1B48, 6, "Precious Jewelry"),
+        ];
+        assert!(loadout.merge_bags_from_live(&[bag.clone()]));
+        assert_eq!(loadout.bag_len(), 1);
+
+        // Empty live list during mission/cutscene MUST NOT wipe saved stash bag.
+        assert!(!loadout.merge_bags_from_live(&[]));
+        assert_eq!(loadout.bag_len(), 1);
+
+        // TOML roundtrip preserves stash bags and nested loot items cleanly.
+        let toml = serialize_loadout_toml(&loadout);
+        assert!(toml.contains("[[stash_bag]]"));
+        assert!(toml.contains("[[stash_bag_item]]"));
+        assert!(toml.contains("0x0F8B3AA4"));
+        let parsed = parse_loadout_toml(Protagonist::Lucia, &toml);
+        assert_eq!(parsed, loadout);
+
+        // Crash with bag completely lost -> restores bag + all loot items.
+        let diff_lost = compute_bag_restore_diff(&parsed, &[]);
+        assert_eq!(diff_lost.missing_bags.len(), 1);
+        assert_eq!(diff_lost.missing_bags[0].hash, 0x0F8B_3AA4);
+        assert_eq!(
+            diff_lost.missing_loot,
+            vec![(0x961E_DE90, 7), (0xF0C2_1B48, 6)]
+        );
+
+        // Bag still carried, but partial loot lost (had 3 Jewelry instead of 7, 6 Precious Jewelry intact).
+        let mut partial_live = SavedBag::new(0x0F8B_3AA4, "Duffel Bag");
+        partial_live.items = vec![
+            SavedBagItem::new(0x961E_DE90, 3, "Jewelry"),
+            SavedBagItem::new(0xF0C2_1B48, 8, "Precious Jewelry"),
+        ];
+        let diff_partial = compute_bag_restore_diff(&parsed, &[partial_live]);
+        assert!(diff_partial.missing_bags.is_empty());
+        // Only tops up missing 4 Jewelry; never lowers Precious Jewelry (8 > 6).
+        assert_eq!(diff_partial.missing_loot, vec![(0x961E_DE90, 4)]);
     }
 }

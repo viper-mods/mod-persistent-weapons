@@ -15,6 +15,7 @@
 extern crate alloc;
 
 mod model;
+mod stash_bag;
 
 use alloc::format;
 use alloc::rc::Rc;
@@ -23,21 +24,24 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use viper::events::GameEvent;
+use viper::items::{Item, MAX_COUNT as MAX_ITEM_GIVE_COUNT};
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::schedule::Flow;
 use viper::weapons::{HANDS, UNARMED};
 use viper::{Error, Game, Mod, Result, Weapon};
 
 use model::{
-    compute_restore_diff, is_persistable_weapon, parse_loadout_toml, serialize_loadout_toml,
-    LoadoutBank, ModConfig, Protagonist, SavedWeapon,
+    compute_bag_restore_diff, compute_restore_diff, is_persistable_weapon, parse_loadout_toml,
+    serialize_loadout_toml, LoadoutBank, ModConfig, Protagonist, SavedWeapon,
 };
+use stash_bag::snapshot_carried_stash_bags;
 
 #[cfg(not(test))]
 viper::register!(register);
 
 const POLL_MS: u64 = 500;
 const AMMO_FIXUP_DELAY_MS: u64 = 700;
+const BAG_LOOT_SETTLE_DELAY_MS: u64 = 850;
 const MAX_STREAM_RETRIES: u8 = 20;
 
 const PAGE_MAIN: u32 = 0;
@@ -45,12 +49,13 @@ const PAGE_MAIN: u32 = 0;
 const ROW_AUTO_RESTORE: usize = 0;
 const ROW_PERSIST_JASON: usize = 1;
 const ROW_PERSIST_LUCIA: usize = 2;
-const ROW_RESTORE_AMMO: usize = 3;
-const ROW_NOTIFY: usize = 4;
-const ROW_SAVE_NOW: usize = 5;
-const ROW_RESTORE_NOW: usize = 6;
-const ROW_CLEAR_SAVED: usize = 7;
-const ROW_STATUS: usize = 8;
+const ROW_PERSIST_BAGS: usize = 3;
+const ROW_RESTORE_AMMO: usize = 4;
+const ROW_NOTIFY: usize = 5;
+const ROW_SAVE_NOW: usize = 6;
+const ROW_RESTORE_NOW: usize = 7;
+const ROW_CLEAR_SAVED: usize = 8;
+const ROW_STATUS: usize = 9;
 
 /// One weapon waiting to be granted during a streaming-safe restore pass.
 struct PendingGrant {
@@ -124,6 +129,9 @@ impl State {
         if let Some(v) = s.get_bool("persist_lucia") {
             cfg.persist_lucia = v;
         }
+        if let Some(v) = s.get_bool("persist_stash_bags") {
+            cfg.persist_stash_bags = v;
+        }
         if let Some(v) = s.get_bool("restore_ammo") {
             cfg.restore_ammo = v;
         }
@@ -145,6 +153,7 @@ impl State {
         let _ = s.set("auto_restore", self.config.auto_restore);
         let _ = s.set("persist_jason", self.config.persist_jason);
         let _ = s.set("persist_lucia", self.config.persist_lucia);
+        let _ = s.set("persist_stash_bags", self.config.persist_stash_bags);
         let _ = s.set("restore_ammo", self.config.restore_ammo);
         let _ = s.set("notify", self.config.notify);
         let _ = s.set("debounce_ms", self.config.debounce_ms);
@@ -172,15 +181,20 @@ impl State {
     }
 
     fn flush_protagonist(&mut self, g: &Game<'_>, who: Protagonist) -> Result<()> {
-        let (count, toml) = {
+        let (w_count, b_count, toml) = {
             let loadout = self.bank.get(who);
-            (loadout.len(), serialize_loadout_toml(loadout))
+            (
+                loadout.len(),
+                loadout.bag_len(),
+                serialize_loadout_toml(loadout),
+            )
         };
         g.write_mod_file(who.file_name(), toml.as_bytes())?;
         self.bank.clear_dirty(who);
         viper::log!(
-            "persistent-weapons: saved {} weapon(s) for {} -> {}",
-            count,
+            "persistent-weapons: saved {} weapon(s), {} stash bag(s) for {} -> {}",
+            w_count,
+            b_count,
             who.display_name(),
             who.file_name()
         );
@@ -275,6 +289,90 @@ fn snapshot_live_weapons(g: &Game<'_>) -> Result<Vec<SavedWeapon>> {
     Ok(out)
 }
 
+/// Restores missing carried stash bags and their loot contents via safe RAGE9 inventory transactions.
+/// Returns `(bags_requested, loot_items_scheduled)`.
+fn restore_stash_bags_for(
+    g: &Game<'_>,
+    st: &State,
+    who: Protagonist,
+    ped_addr: usize,
+    ped_slot: u32,
+) -> (u32, u32) {
+    if !st.config.persist_stash_bags {
+        return (0, 0);
+    }
+    let saved = st.bank.get(who);
+    if saved.stash_bags.is_empty() {
+        return (0, 0);
+    }
+    let Ok(me) = g.player() else {
+        return (0, 0);
+    };
+
+    let live_bags = snapshot_carried_stash_bags(g, who);
+    let diff = compute_bag_restore_diff(saved, &live_bags);
+    if diff.is_empty() {
+        return (0, 0);
+    }
+
+    let mut bags_requested = 0u32;
+    for bag in &diff.missing_bags {
+        let item = Item::from_hash(bag.hash);
+        if me.item_count(item).unwrap_or(0) > 0 {
+            continue;
+        }
+        match me.give_item(item, 1) {
+            Ok(()) => {
+                bags_requested += 1;
+                viper::log!(
+                    "persistent-weapons: requested carried stash bag 0x{:08X} for {}",
+                    bag.hash,
+                    who.display_name()
+                );
+            }
+            Err(e) => {
+                viper::log!(
+                    "persistent-weapons: stash bag 0x{:08X} refused by inventory: {e}",
+                    bag.hash
+                );
+            }
+        }
+    }
+
+    let loot_planned = diff.missing_loot.len() as u32;
+    if !diff.missing_loot.is_empty() {
+        let loot_items = diff.missing_loot;
+        let delay = if bags_requested > 0 {
+            BAG_LOOT_SETTLE_DELAY_MS
+        } else {
+            100
+        };
+        g.after(delay, move |g| {
+            let Ok(me) = g.player() else {
+                return Ok(());
+            };
+            if me.entity().address() != ped_addr || me.entity().slot() != ped_slot {
+                return Ok(());
+            }
+            for &(hash, delta) in &loot_items {
+                let count = delta.min(MAX_ITEM_GIVE_COUNT);
+                if count == 0 {
+                    continue;
+                }
+                if let Err(e) = me.give_item(Item::from_hash(hash), count) {
+                    viper::log!(
+                        "persistent-weapons: stash bag loot 0x{:08X} x{count} skipped: {e}",
+                        hash
+                    );
+                }
+            }
+            Ok(())
+        });
+    }
+
+    (bags_requested, loot_planned)
+}
+
 /// Starts a streaming-safe restore job for `who` by diffing saved vs live inventory.
 fn begin_restore_job(
     g: &Game<'_>,
@@ -288,7 +386,7 @@ fn begin_restore_job(
     if saved.is_empty() {
         if manual {
             let _ = g.notify(&format!(
-                "No saved weapons for {} yet",
+                "No saved weapons or stash bags for {} yet",
                 who.display_name()
             ));
         }
@@ -296,17 +394,41 @@ fn begin_restore_job(
         return Ok(());
     }
 
+    let (bags_restored, loot_restored) = restore_stash_bags_for(g, st, who, ped_addr, ped_slot);
+
     let live = snapshot_live_weapons(g)?;
     let diff = compute_restore_diff(&saved, &live, st.config.restore_ammo);
     if diff.is_empty() {
-        if manual {
-            let _ = g.notify(&format!(
-                "{} already has all {} saved weapon(s)",
+        if bags_restored > 0 || loot_restored > 0 {
+            if manual || st.config.notify {
+                let _ = g.notify(&format!(
+                    "Persistent Weapons: restored {} stash bag(s) (+{} loot stack(s)) for {}",
+                    bags_restored,
+                    loot_restored,
+                    who.display_name()
+                ));
+            }
+            st.last_status = format!(
+                "{}: restored {} bag(s)",
                 who.display_name(),
-                saved.len()
-            ));
+                bags_restored
+            );
+        } else {
+            if manual {
+                let _ = g.notify(&format!(
+                    "{} already has all {} saved weapon(s) & {} bag(s)",
+                    who.display_name(),
+                    saved.len(),
+                    saved.bag_len()
+                ));
+            }
+            st.last_status = format!(
+                "{}: synced ({}w/{}b)",
+                who.display_name(),
+                saved.len(),
+                saved.bag_len()
+            );
         }
-        st.last_status = format!("{}: all {} weapon(s) present", who.display_name(), saved.len());
         return Ok(());
     }
 
@@ -501,7 +623,7 @@ fn step_restore_job(g: &Game<'_>, st: &mut State, who: Protagonist, ped_addr: us
     }
 }
 
-/// Manual action: exact snapshot of current protagonist's weapons, flushed immediately to disk.
+/// Manual action: exact snapshot of current protagonist's weapons & stash bags, flushed immediately.
 fn action_save_now(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<()> {
     let mut st = state.borrow_mut();
     st.ensure_disk_loaded(g);
@@ -510,13 +632,27 @@ fn action_save_now(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<()> {
         return Ok(());
     };
     let live = snapshot_live_weapons(g)?;
-    let count = live.len();
+    let w_count = live.len();
     st.bank.get_mut(who).replace_from_snapshot(&live);
+    let b_count = if st.config.persist_stash_bags {
+        let live_bags = snapshot_carried_stash_bags(g, who);
+        let n = live_bags.len();
+        st.bank.get_mut(who).replace_bags_from_snapshot(&live_bags);
+        n
+    } else {
+        st.bank.get(who).bag_len()
+    };
     st.flush_protagonist(g, who)?;
-    st.last_status = format!("{}: saved {} weapon(s)", who.display_name(), count);
+    st.last_status = format!(
+        "{}: saved {}w/{}b",
+        who.display_name(),
+        w_count,
+        b_count
+    );
     let _ = g.notify(&format!(
-        "Persistent Weapons: saved {} weapon(s) for {}",
-        count,
+        "Persistent Weapons: saved {} weapon(s) & {} stash bag(s) for {}",
+        w_count,
+        b_count,
         who.display_name()
     ));
     Ok(())
@@ -618,17 +754,29 @@ fn tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         return Ok(Flow::Continue);
     }
 
-    // 5. Continuous watcher: merge any newly picked-up weapons or ammo changes.
+    // 5. Continuous watcher: merge any newly picked-up weapons, ammo changes, or carried stash bags.
     if st.config.persist_enabled_for(who) {
+        let mut changed = false;
         if let Ok(live) = snapshot_live_weapons(g) {
             if st.bank.get_mut(who).merge_from_live(&live) {
-                st.bank.mark_dirty(who, now);
-                st.last_status = format!(
-                    "{}: {} weapon(s) tracked",
-                    who.display_name(),
-                    st.bank.get(who).len()
-                );
+                changed = true;
             }
+        }
+        if st.config.persist_stash_bags {
+            let live_bags = snapshot_carried_stash_bags(g, who);
+            if st.bank.get_mut(who).merge_bags_from_live(&live_bags) {
+                changed = true;
+            }
+        }
+        if changed {
+            st.bank.mark_dirty(who, now);
+            let l = st.bank.get(who);
+            st.last_status = format!(
+                "{}: {}w/{}b tracked",
+                who.display_name(),
+                l.len(),
+                l.bag_len()
+            );
         }
     }
 
@@ -648,8 +796,10 @@ impl PersistentWeaponsMenu {
             .map(|(w, _, _)| w.display_name())
             .or_else(|| st.active_protagonist.map(|w| w.display_name()))
             .unwrap_or("None");
-        let jason_n = st.bank.get(Protagonist::Jason).len();
-        let lucia_n = st.bank.get(Protagonist::Lucia).len();
+        let jason_w = st.bank.get(Protagonist::Jason).len();
+        let jason_b = st.bank.get(Protagonist::Jason).bag_len();
+        let lucia_w = st.bank.get(Protagonist::Lucia).len();
+        let lucia_b = st.bank.get(Protagonist::Lucia).bag_len();
         let dirty_tag = if st.bank.is_dirty(Protagonist::Jason)
             || st.bank.is_dirty(Protagonist::Lucia)
         {
@@ -660,29 +810,31 @@ impl PersistentWeaponsMenu {
 
         alloc::vec![
             Row::toggle("Auto-Restore on Load / Crash", st.config.auto_restore)
-                .description("Automatically restores missing saved weapons once safely spawned in free roam"),
+                .description("Automatically restores missing saved weapons & stash bags once safely spawned in free roam"),
             Row::toggle("Persist Jason's Weapons", st.config.persist_jason)
                 .description("Track and persist Jason's picked-up and carried weapons (jason_weapons.toml)"),
             Row::toggle("Persist Lucia's Weapons", st.config.persist_lucia)
                 .description("Track and persist Lucia's picked-up and carried weapons (lucia_weapons.toml)"),
+            Row::toggle("Persist Carried Stash Bags", st.config.persist_stash_bags)
+                .description("Track and restore carried duffel/stash bags and their loot contents across crashes"),
             Row::toggle("Restore Ammo Counts", st.config.restore_ammo)
                 .description("Top up restored weapons to their saved round count (never reduces ammo)"),
             Row::toggle("On-Screen Notifications", st.config.notify)
-                .description("Show a brief notification when weapons are restored"),
+                .description("Show a brief notification when weapons or stash bags are restored"),
             Row::action("Save Current Loadout Now")
                 .detail(active_name)
-                .description("Immediately snapshot the active protagonist's exact current weapons to disk"),
+                .description("Immediately snapshot the active protagonist's exact current weapons & stash bags to disk"),
             Row::action("Restore Saved Loadout")
                 .detail(active_name)
-                .description("Immediately restore any missing saved weapons for the active protagonist"),
+                .description("Immediately restore any missing saved weapons & stash bags for the active protagonist"),
             Row::action("Clear Saved Loadout")
                 .detail(active_name)
-                .description("Erase the saved weapon loadout file for the active protagonist"),
+                .description("Erase the saved weapon & stash bag loadout file for the active protagonist"),
             Row::action(format!(
-                "Saved: Jason {jason_n} | Lucia {lucia_n}{dirty_tag}"
+                "Jason {jason_w}w/{jason_b}b | Lucia {lucia_w}w/{lucia_b}b{dirty_tag}"
             ))
             .detail(&st.last_status)
-            .description("Live per-protagonist saved weapon counts and watcher status"),
+            .description("Live per-protagonist saved weapon (w) & stash bag (b) counts"),
         ]
     }
 
@@ -716,6 +868,7 @@ impl MenuHandler for PersistentWeaponsMenu {
                         ROW_AUTO_RESTORE => st.config.auto_restore = on,
                         ROW_PERSIST_JASON => st.config.persist_jason = on,
                         ROW_PERSIST_LUCIA => st.config.persist_lucia = on,
+                        ROW_PERSIST_BAGS => st.config.persist_stash_bags = on,
                         ROW_RESTORE_AMMO => st.config.restore_ammo = on,
                         ROW_NOTIFY => st.config.notify = on,
                         _ => {}

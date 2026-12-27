@@ -134,6 +134,13 @@
     </div>
     <div class="row">
       <label>
+        Persist Carried Stash Bags
+        <span class="hint">Track and restore carried duffel/stash bags and their loot contents across crashes.</span>
+      </label>
+      <input id="persist_stash_bags" type="checkbox" checked />
+    </div>
+    <div class="row">
+      <label>
         Restore Ammo Counts
         <span class="hint">Tops up each restored weapon to its saved round count (never reduces existing ammo).</span>
       </label>
@@ -185,6 +192,7 @@
       auto_restore: true,
       persist_jason: true,
       persist_lucia: true,
+      persist_stash_bags: true,
       restore_ammo: true,
       notify: true,
       debounce_ms: 2000,
@@ -221,6 +229,7 @@
       document.getElementById('auto_restore').checked = parseBool(mod.auto_restore, DEFAULTS.auto_restore);
       document.getElementById('persist_jason').checked = parseBool(mod.persist_jason, DEFAULTS.persist_jason);
       document.getElementById('persist_lucia').checked = parseBool(mod.persist_lucia, DEFAULTS.persist_lucia);
+      document.getElementById('persist_stash_bags').checked = parseBool(mod.persist_stash_bags, DEFAULTS.persist_stash_bags);
       document.getElementById('restore_ammo').checked = parseBool(mod.restore_ammo, DEFAULTS.restore_ammo);
       document.getElementById('notify').checked = parseBool(mod.notify, DEFAULTS.notify);
       document.getElementById('debounce_ms').value = parseIntClamped(mod.debounce_ms, DEFAULTS.debounce_ms, 500, 15000);
@@ -232,6 +241,7 @@
         auto_restore: document.getElementById('auto_restore').checked,
         persist_jason: document.getElementById('persist_jason').checked,
         persist_lucia: document.getElementById('persist_lucia').checked,
+        persist_stash_bags: document.getElementById('persist_stash_bags').checked,
         restore_ammo: document.getElementById('restore_ammo').checked,
         notify: document.getElementById('notify').checked,
         debounce_ms: parseIntClamped(document.getElementById('debounce_ms').value, DEFAULTS.debounce_ms, 500, 15000),
