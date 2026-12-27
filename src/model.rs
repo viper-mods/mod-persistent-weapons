@@ -5,7 +5,21 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Built-in unarmed weapon hashes that must never be persisted or restored.
+/// Currency hash (`CURRENCY_CASH`) — must NEVER be touched by weapon/bag item restore.
+pub const CURRENCY_CASH_HASH: u32 = 0x7C40_7083;
+
+/// Known carried duffel / stash bag container hashes (container items, NOT stackable consumables).
+pub const KNOWN_STASH_BAG_HASHES: &[u32] = &[0x0F8B_3AA4, 0x8C70_3474];
+
+/// Returns `true` if `hash` is a safe stackable bag-loot item (never cash, weapons, or bag containers).
+#[inline]
+pub fn is_safe_bag_loot_item(hash: u32) -> bool {
+    hash != 0
+        && hash != CURRENCY_CASH_HASH
+        && hash != WEAPON_UNARMED_HASH
+        && hash != WEAPON_HANDS_HASH
+        && !KNOWN_STASH_BAG_HASHES.contains(&hash)
+}
 pub const WEAPON_UNARMED_HASH: u32 = 0xA271_9263;
 pub const WEAPON_HANDS_HASH: u32 = 0x5595_784F;
 
@@ -104,7 +118,7 @@ impl Default for ModConfig {
             auto_restore: true,
             persist_jason: true,
             persist_lucia: true,
-            persist_stash_bags: true,
+            persist_stash_bags: false,
             restore_ammo: true,
             notify: true,
             debounce_ms: DEFAULT_DEBOUNCE_MS,
@@ -199,7 +213,7 @@ impl SavedBag {
     pub fn normalize(&mut self) {
         let mut out: Vec<SavedBagItem> = Vec::with_capacity(self.items.len());
         for it in self.items.drain(..) {
-            if it.hash == 0 || it.count == 0 {
+            if !is_safe_bag_loot_item(it.hash) || it.count == 0 {
                 continue;
             }
             if let Some(existing) = out.iter_mut().find(|e| e.hash == it.hash) {
@@ -563,6 +577,7 @@ pub struct BagRestoreDiff {
     pub missing_loot: Vec<(u32, u32)>,
 }
 
+#[cfg(test)]
 impl BagRestoreDiff {
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -584,7 +599,7 @@ pub fn compute_bag_restore_diff(saved: &SavedLoadout, live_bags: &[SavedBag]) ->
             diff.missing_bags.push(sb.clone());
         }
         for saved_item in &sb.items {
-            if saved_item.hash == 0 || saved_item.count == 0 {
+            if !is_safe_bag_loot_item(saved_item.hash) || saved_item.count == 0 {
                 continue;
             }
             let live_count = live_bag
@@ -1130,7 +1145,17 @@ mod tests {
         let parsed = parse_loadout_toml(Protagonist::Lucia, &toml);
         assert_eq!(parsed, loadout);
 
-        // Crash with bag completely lost -> restores bag + all loot items.
+        // Crash with bag completely lost -> records missing bag, and filters out cash/containers from loot.
+        let mut bag_with_cash = SavedBag::new(0x0F8B_3AA4, "Duffel Bag");
+        bag_with_cash.items = vec![
+            SavedBagItem::new(CURRENCY_CASH_HASH, 15_000, "Cash"),
+            SavedBagItem::new(0x0F8B_3AA4, 1, "Nested Bag"),
+            SavedBagItem::new(0x961E_DE90, 7, "Jewelry"),
+        ];
+        bag_with_cash.normalize();
+        assert_eq!(bag_with_cash.items.len(), 1);
+        assert_eq!(bag_with_cash.items[0].hash, 0x961E_DE90);
+
         let diff_lost = compute_bag_restore_diff(&parsed, &[]);
         assert_eq!(diff_lost.missing_bags.len(), 1);
         assert_eq!(diff_lost.missing_bags[0].hash, 0x0F8B_3AA4);

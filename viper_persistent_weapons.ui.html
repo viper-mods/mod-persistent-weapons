@@ -134,10 +134,10 @@
     </div>
     <div class="row">
       <label>
-        Persist Carried Stash Bags
-        <span class="hint">Track and restore carried duffel/stash bags and their loot contents across crashes.</span>
+        Stash Bag Loot Sync (Experimental)
+        <span class="hint">Opt-in: tops up lost loot inside an already-carried stash bag (never touches cash or bag containers).</span>
       </label>
-      <input id="persist_stash_bags" type="checkbox" checked />
+      <input id="persist_stash_bags" type="checkbox" />
     </div>
     <div class="row">
       <label>
@@ -192,7 +192,7 @@
       auto_restore: true,
       persist_jason: true,
       persist_lucia: true,
-      persist_stash_bags: true,
+      persist_stash_bags: false,
       restore_ammo: true,
       notify: true,
       debounce_ms: 2000,

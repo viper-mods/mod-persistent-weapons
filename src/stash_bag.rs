@@ -8,10 +8,11 @@ use alloc::vec::Vec;
 
 use viper::commands::Args;
 use viper::items::Item;
-use viper::weapons::HANDS;
 use viper::Game;
 
-use crate::model::{Protagonist, SavedBag, SavedBagItem};
+use crate::model::{
+    is_safe_bag_loot_item, Protagonist, SavedBag, SavedBagItem, KNOWN_STASH_BAG_HASHES,
+};
 
 // Verified GTA VI 1.0.2.1 native hashes.
 const NATIVE_GET_INVENTORY_ID_FROM_PED: u64 = 0x5C09_919C_EC2D_CB5D;
@@ -28,9 +29,8 @@ const JASON_BRANCH_SLOT: u32 = 0xD07C_7F8D;
 const BAG_PARENT_HASH: u32 = 0xADD5_3A2D;
 const BAG_PARENT_SLOT: u32 = 0x5E21_B84F;
 const BAG_CHILD_SLOT: u32 = 0x2A0D_E6F6;
-
-/// Known verified carried duffel / stash bag item hashes (used as fallback when unarmed).
-pub const KNOWN_STASH_BAG_HASHES: &[u32] = &[0x0F8B_3AA4, 0x8C70_3474];
+/// Verified stash-bag loot child slot (`0xE2F17C38`). Only children in this slot are bag loot.
+const BAG_LOOT_SLOT: u32 = 0xE2F1_7C38;
 
 const MAX_ASCENTS: usize = 24;
 const MAX_CHILDREN_SCAN: u32 = 128;
@@ -159,12 +159,11 @@ fn get_inventory_id(g: &Game<'_>) -> Option<u32> {
     (id != 0 && id != u32::MAX).then_some(id)
 }
 
-/// Finds a verified anchor GUID inside `inv_id` so we can ascend to the shared inventory root.
+/// Finds a verified anchor GUID inside `inv_id` using only the verified weapon-GUID native.
 fn find_anchor_guid(g: &Game<'_>, inv_id: u32) -> Option<GuidBuf> {
     let me = g.player().ok()?;
     let h = me.handle().ok()?;
 
-    // 1. Fast verified native path: current weapon GUID (when armed).
     let mut guid = GuidBuf::default();
     let mut a = Args::new();
     a.handle(h).ptr(guid.bytes.as_mut_ptr());
@@ -175,59 +174,6 @@ fn find_anchor_guid(g: &Game<'_>, inv_id: u32) -> Option<GuidBuf> {
         let mut rec = InvRecord::default();
         if read_item(g, inv_id, &guid, &mut rec) && rec.guid().same16(&guid) {
             return Some(guid);
-        }
-    }
-
-    // 2. Fallback when unarmed: read `HANDS` item key directly from `CInventory` and verify via `read_item`.
-    let ped_addr = me.entity().address();
-    // SAFETY: `me` is a live player ped; `inventory` and `find_item` validate pointers.
-    let raw_keys: Option<(u64, u64)> = unsafe {
-        let inv = viper_rt::engine::inventory(ped_addr);
-        if inv == 0 {
-            None
-        } else {
-            let item = viper_rt::engine::find_item(inv, HANDS.hash());
-            if item == 0 {
-                None
-            } else {
-                let k0 = viper_rt::engine::rd::<u64>(item + viper_rt::layout::game::inventory::ITEM_KEY);
-                let k1 = viper_rt::engine::rd::<u64>(item + viper_rt::layout::game::inventory::ITEM_KEY + 8);
-                Some((k0, k1))
-            }
-        }
-    };
-
-    if let Some((k0, k1)) = raw_keys {
-        // Try both script-swapped u32 order (as in `weapons.rs`) and raw LE byte order; accept
-        // ONLY if `INVENTORY_GET_INVENTORY_ITEM` positively confirms the GUID.
-        let candidates = [
-            [
-                ((k0 >> 32) as u32).to_le_bytes(),
-                (k0 as u32).to_le_bytes(),
-                ((k1 >> 32) as u32).to_le_bytes(),
-                (k1 as u32).to_le_bytes(),
-            ],
-            [
-                (k0 as u32).to_le_bytes(),
-                ((k0 >> 32) as u32).to_le_bytes(),
-                (k1 as u32).to_le_bytes(),
-                ((k1 >> 32) as u32).to_le_bytes(),
-            ],
-        ];
-        for c in candidates {
-            let mut raw = [0u8; 16];
-            raw[0..4].copy_from_slice(&c[0]);
-            raw[4..8].copy_from_slice(&c[1]);
-            raw[8..12].copy_from_slice(&c[2]);
-            raw[12..16].copy_from_slice(&c[3]);
-            let cand = GuidBuf::from_16(&raw);
-            if cand.is_zero() {
-                continue;
-            }
-            let mut rec = InvRecord::default();
-            if read_item(g, inv_id, &cand, &mut rec) && rec.guid().same16(&cand) {
-                return Some(cand);
-            }
         }
     }
 
@@ -338,7 +284,7 @@ fn snapshot_via_inventory_tree(g: &Game<'_>, who: Protagonist) -> Option<Vec<Sav
             }
             let mut bag = SavedBag::new(bag_hash, item_display_name(g, bag_hash));
 
-            // Enumerate child loot items inside this carried bag (e.g. slot `0xE2F17C38`).
+            // Enumerate ONLY verified bag-loot children in slot `0xE2F17C38` (never cash/weapons/containers).
             let bag_guid = bag_rec.guid();
             let loot_count = bag_rec.child_count().min(MAX_CHILDREN_SCAN);
             for k in 0..loot_count {
@@ -346,9 +292,12 @@ fn snapshot_via_inventory_tree(g: &Game<'_>, who: Protagonist) -> Option<Vec<Sav
                 if !read_child(g, inv_id, &bag_guid, k, &mut loot_rec) {
                     continue;
                 }
+                if loot_rec.slot_hash() != BAG_LOOT_SLOT {
+                    continue;
+                }
                 let loot_hash = loot_rec.item_hash();
                 let qty = loot_rec.quantity();
-                if loot_hash != 0 && qty > 0 {
+                if is_safe_bag_loot_item(loot_hash) && qty > 0 {
                     bag.items.push(SavedBagItem::new(
                         loot_hash,
                         qty,

@@ -40,8 +40,8 @@ use stash_bag::snapshot_carried_stash_bags;
 viper::register!(register);
 
 const POLL_MS: u64 = 500;
+const BAG_SCAN_INTERVAL_MS: u64 = 5_000;
 const AMMO_FIXUP_DELAY_MS: u64 = 700;
-const BAG_LOOT_SETTLE_DELAY_MS: u64 = 850;
 const MAX_STREAM_RETRIES: u8 = 20;
 
 const PAGE_MAIN: u32 = 0;
@@ -82,6 +82,7 @@ struct State {
     bank: LoadoutBank,
     disk_loaded: bool,
     tick_ms: u64,
+    last_bag_scan_ms: u64,
     active_protagonist: Option<Protagonist>,
     /// Set to `Some(ready_at_ms)` when a protagonist needs a post-spawn auto-restore check.
     pending_restore_jason: Option<u64>,
@@ -97,6 +98,7 @@ impl State {
             bank: LoadoutBank::new(),
             disk_loaded: false,
             tick_ms: 0,
+            last_bag_scan_ms: 0,
             active_protagonist: None,
             pending_restore_jason: None,
             pending_restore_lucia: None,
@@ -289,8 +291,12 @@ fn snapshot_live_weapons(g: &Game<'_>) -> Result<Vec<SavedWeapon>> {
     Ok(out)
 }
 
-/// Restores missing carried stash bags and their loot contents via safe RAGE9 inventory transactions.
-/// Returns `(bags_requested, loot_items_scheduled)`.
+/// Restores missing stackable loot inside an already-carried stash bag (experimental, opt-in).
+///
+/// IMPORTANT: Never calls `Ped::give_item` on bag container hashes (`0x0F8B3AA4`/`0x8C703474`) or
+/// `CURRENCY_CASH` (`0x7C407083`), because `Inventory_AddItemsChecked` is only for stackable items
+/// and calling it on container entities or cash can wedge RAGE9 pickup transactions.
+/// Returns `(0, loot_items_scheduled)`.
 fn restore_stash_bags_for(
     g: &Game<'_>,
     st: &State,
@@ -305,72 +311,46 @@ fn restore_stash_bags_for(
     if saved.stash_bags.is_empty() {
         return (0, 0);
     }
-    let Ok(me) = g.player() else {
-        return (0, 0);
-    };
 
     let live_bags = snapshot_carried_stash_bags(g, who);
-    let diff = compute_bag_restore_diff(saved, &live_bags);
-    if diff.is_empty() {
+    // Only restore bag loot when the player actually carries a live stash bag container.
+    if live_bags.is_empty() {
         return (0, 0);
     }
 
-    let mut bags_requested = 0u32;
-    for bag in &diff.missing_bags {
-        let item = Item::from_hash(bag.hash);
-        if me.item_count(item).unwrap_or(0) > 0 {
-            continue;
-        }
-        match me.give_item(item, 1) {
-            Ok(()) => {
-                bags_requested += 1;
-                viper::log!(
-                    "persistent-weapons: requested carried stash bag 0x{:08X} for {}",
-                    bag.hash,
-                    who.display_name()
-                );
-            }
-            Err(e) => {
-                viper::log!(
-                    "persistent-weapons: stash bag 0x{:08X} refused by inventory: {e}",
-                    bag.hash
-                );
-            }
-        }
+    let diff = compute_bag_restore_diff(saved, &live_bags);
+    if diff.missing_loot.is_empty() {
+        return (0, 0);
     }
 
     let loot_planned = diff.missing_loot.len() as u32;
-    if !diff.missing_loot.is_empty() {
-        let loot_items = diff.missing_loot;
-        let delay = if bags_requested > 0 {
-            BAG_LOOT_SETTLE_DELAY_MS
-        } else {
-            100
+    let loot_items = diff.missing_loot;
+    g.after(200, move |g| {
+        let Ok(me) = g.player() else {
+            return Ok(());
         };
-        g.after(delay, move |g| {
-            let Ok(me) = g.player() else {
-                return Ok(());
-            };
-            if me.entity().address() != ped_addr || me.entity().slot() != ped_slot {
-                return Ok(());
+        if me.entity().address() != ped_addr || me.entity().slot() != ped_slot {
+            return Ok(());
+        }
+        for &(hash, delta) in &loot_items {
+            if !model::is_safe_bag_loot_item(hash) {
+                continue;
             }
-            for &(hash, delta) in &loot_items {
-                let count = delta.min(MAX_ITEM_GIVE_COUNT);
-                if count == 0 {
-                    continue;
-                }
-                if let Err(e) = me.give_item(Item::from_hash(hash), count) {
-                    viper::log!(
-                        "persistent-weapons: stash bag loot 0x{:08X} x{count} skipped: {e}",
-                        hash
-                    );
-                }
+            let count = delta.min(MAX_ITEM_GIVE_COUNT);
+            if count == 0 {
+                continue;
             }
-            Ok(())
-        });
-    }
+            if let Err(e) = me.give_item(Item::from_hash(hash), count) {
+                viper::log!(
+                    "persistent-weapons: stash bag loot 0x{:08X} x{count} skipped: {e}",
+                    hash
+                );
+            }
+        }
+        Ok(())
+    });
 
-    (bags_requested, loot_planned)
+    (0, loot_planned)
 }
 
 /// Starts a streaming-safe restore job for `who` by diffing saved vs live inventory.
@@ -762,7 +742,10 @@ fn tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
                 changed = true;
             }
         }
-        if st.config.persist_stash_bags {
+        if st.config.persist_stash_bags
+            && now.saturating_sub(st.last_bag_scan_ms) >= BAG_SCAN_INTERVAL_MS
+        {
+            st.last_bag_scan_ms = now;
             let live_bags = snapshot_carried_stash_bags(g, who);
             if st.bank.get_mut(who).merge_bags_from_live(&live_bags) {
                 changed = true;
@@ -815,8 +798,8 @@ impl PersistentWeaponsMenu {
                 .description("Track and persist Jason's picked-up and carried weapons (jason_weapons.toml)"),
             Row::toggle("Persist Lucia's Weapons", st.config.persist_lucia)
                 .description("Track and persist Lucia's picked-up and carried weapons (lucia_weapons.toml)"),
-            Row::toggle("Persist Carried Stash Bags", st.config.persist_stash_bags)
-                .description("Track and restore carried duffel/stash bags and their loot contents across crashes"),
+            Row::toggle("Stash Bag Loot Sync (Experimental)", st.config.persist_stash_bags)
+                .description("Opt-in: tops up lost loot inside an already-carried stash bag (never touches cash or bag containers)"),
             Row::toggle("Restore Ammo Counts", st.config.restore_ammo)
                 .description("Top up restored weapons to their saved round count (never reduces ammo)"),
             Row::toggle("On-Screen Notifications", st.config.notify)
