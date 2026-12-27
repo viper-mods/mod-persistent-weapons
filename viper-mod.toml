@@ -1,9 +1,7 @@
-# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
-# Rename: `id` is the store id (the store's repository is viper-mods/mod-<id>), `dll` is what
-# cargo builds.
-id = "template"
-dll = "viper_mod_template.dll"
-name = "Mod Template"
-description = "Endless stamina on a hotkey (Ctrl+Shift+T, rebindable in Key Bindings), remembered between sessions. The starting point for new VIper mods."
+id = "persistent-weapons"
+dll = "viper_persistent_weapons.dll"
+ui = "viper_persistent_weapons.ui.html"
+name = "Persistent Weapons"
+description = "Never lose picked-up or carried guns to a crash again! Continuously watches Jason and Lucia's inventories separately, persists newly picked-up weapons and ammo to clean per-protagonist TOML files with debounced atomic writes, and automatically restores any missing weapons (and optional ammo) once safely spawned in free roam. Includes an in-game VIper menu (auto-assigned in Key Bindings) and a Launcher settings page with Save Now, Restore, and Clear controls."
 license = "GPL-3.0-or-later"
 abi = 2

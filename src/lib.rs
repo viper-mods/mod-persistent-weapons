@@ -1,79 +1,837 @@
-//! VIper mod template: Endless Stamina.
+//! Persistent Weapons (`viper_persistent_weapons` v0.1.0-beta.1):
+//! Never lose picked-up or carried guns to a game crash or reload again!
 //!
-//! Press Ctrl+Shift+T (or whatever the player bound `toggle` to) to switch endless stamina on or
-//! off. The mod shows a notification naming the key, and remembers the choice in
-//! `mods\viper-mod-template\settings.toml`, so it is back the next time the game starts.
-//!
-//! Start your own mod from here: rename it (see README.md), then replace `toggle` and `apply`.
+//! - Continuously watches **Jason** and **Lucia**'s inventories separately in free roam.
+//! - Automatically persists newly picked-up ground/enemy weapons and ammo changes to clean
+//!   per-protagonist TOML files (`mods/viper-persistent-weapons/jason_weapons.toml` and
+//!   `lucia_weapons.toml`) using debounced atomic writes (zero disk spam, zero frame hitches).
+//! - On game load / session start / character switch, waits until the player is safely spawned
+//!   in free roam (not in a cutscene or dead) and restores any saved weapons missing from their
+//!   inventory — handling asynchronous weapon model streaming cleanly across ticks.
 
-// There is no Rust standard library inside the game: `core` and `alloc` only.
-#![no_std]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(test, allow(dead_code))]
 
 extern crate alloc;
 
+mod model;
+
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
 
-use viper::{Chord, Game, Key, Mod, Result};
+use viper::events::GameEvent;
+use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+use viper::schedule::Flow;
+use viper::weapons::{HANDS, UNARMED};
+use viper::{Error, Game, Mod, Result, Weapon};
 
-// Generates the entry point VIper calls; `register` runs once when the mod loads.
+use model::{
+    compute_restore_diff, is_persistable_weapon, parse_loadout_toml, serialize_loadout_toml,
+    LoadoutBank, ModConfig, Protagonist, SavedWeapon,
+};
+
+#[cfg(not(test))]
 viper::register!(register);
 
-/// The action's name: what the log, `[keys]` in the mod's config and the launcher's Key Bindings
-/// tab call it.
-const ACTION: &str = "toggle";
-/// The default key, as `[keys]` writes it. Check the store's key table before picking one.
-const DEFAULT_KEY: &str = "Ctrl+Shift+T";
-/// The setting that remembers the choice (`[mod] endless_stamina = true`).
-const SETTING: &str = "endless_stamina";
+const POLL_MS: u64 = 500;
+const AMMO_FIXUP_DELAY_MS: u64 = 700;
+const MAX_STREAM_RETRIES: u8 = 20;
+
+const PAGE_MAIN: u32 = 0;
+
+const ROW_AUTO_RESTORE: usize = 0;
+const ROW_PERSIST_JASON: usize = 1;
+const ROW_PERSIST_LUCIA: usize = 2;
+const ROW_RESTORE_AMMO: usize = 3;
+const ROW_NOTIFY: usize = 4;
+const ROW_SAVE_NOW: usize = 5;
+const ROW_RESTORE_NOW: usize = 6;
+const ROW_CLEAR_SAVED: usize = 7;
+const ROW_STATUS: usize = 8;
+
+/// One weapon waiting to be granted during a streaming-safe restore pass.
+struct PendingGrant {
+    weapon: Weapon,
+    ammo: u32,
+    retries: u8,
+}
+
+/// Active multi-tick restore job for one protagonist.
+struct RestoreJob {
+    protagonist: Protagonist,
+    ped_addr: usize,
+    ped_slot: u32,
+    previously_held: Option<Weapon>,
+    pending_grants: Vec<PendingGrant>,
+    ammo_fixups: Vec<(Weapon, u32)>,
+    granted_count: u32,
+    topup_count: u32,
+    manual: bool,
+}
+
+struct State {
+    config: ModConfig,
+    bank: LoadoutBank,
+    disk_loaded: bool,
+    tick_ms: u64,
+    active_protagonist: Option<Protagonist>,
+    /// Set to `Some(ready_at_ms)` when a protagonist needs a post-spawn auto-restore check.
+    pending_restore_jason: Option<u64>,
+    pending_restore_lucia: Option<u64>,
+    restore_job: Option<RestoreJob>,
+    last_status: String,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            config: ModConfig::default(),
+            bank: LoadoutBank::new(),
+            disk_loaded: false,
+            tick_ms: 0,
+            active_protagonist: None,
+            pending_restore_jason: None,
+            pending_restore_lucia: None,
+            restore_job: None,
+            last_status: String::from("Waiting for free roam"),
+        }
+    }
+
+    fn pending_restore_mut(&mut self, who: Protagonist) -> &mut Option<u64> {
+        match who {
+            Protagonist::Jason => &mut self.pending_restore_jason,
+            Protagonist::Lucia => &mut self.pending_restore_lucia,
+        }
+    }
+
+    fn schedule_restore(&mut self, who: Protagonist, delay_ms: u64) {
+        let at = self.tick_ms.saturating_add(delay_ms);
+        *self.pending_restore_mut(who) = Some(at);
+    }
+
+    fn load_settings(&mut self, g: &Game<'_>) {
+        let s = g.settings();
+        let mut cfg = ModConfig::default();
+        if let Some(v) = s.get_bool("auto_restore") {
+            cfg.auto_restore = v;
+        }
+        if let Some(v) = s.get_bool("persist_jason") {
+            cfg.persist_jason = v;
+        }
+        if let Some(v) = s.get_bool("persist_lucia") {
+            cfg.persist_lucia = v;
+        }
+        if let Some(v) = s.get_bool("restore_ammo") {
+            cfg.restore_ammo = v;
+        }
+        if let Some(v) = s.get_bool("notify") {
+            cfg.notify = v;
+        }
+        if let Some(v) = s.get_u64("debounce_ms") {
+            cfg.debounce_ms = v;
+        }
+        if let Some(v) = s.get_u64("restore_delay_ms") {
+            cfg.restore_delay_ms = v;
+        }
+        cfg.clamp_timings();
+        self.config = cfg;
+    }
+
+    fn save_settings(&self, g: &Game<'_>) {
+        let s = g.settings();
+        let _ = s.set("auto_restore", self.config.auto_restore);
+        let _ = s.set("persist_jason", self.config.persist_jason);
+        let _ = s.set("persist_lucia", self.config.persist_lucia);
+        let _ = s.set("restore_ammo", self.config.restore_ammo);
+        let _ = s.set("notify", self.config.notify);
+        let _ = s.set("debounce_ms", self.config.debounce_ms);
+        let _ = s.set("restore_delay_ms", self.config.restore_delay_ms);
+        let _ = s.save();
+    }
+
+    fn ensure_disk_loaded(&mut self, g: &Game<'_>) {
+        if self.disk_loaded {
+            return;
+        }
+        self.disk_loaded = true;
+        for who in [Protagonist::Jason, Protagonist::Lucia] {
+            if let Ok(text) = g.read_mod_text(who.file_name()) {
+                let parsed = parse_loadout_toml(who, &text);
+                let count = parsed.len();
+                *self.bank.get_mut(who) = parsed;
+                viper::log!(
+                    "persistent-weapons: loaded {} saved weapon(s) for {}",
+                    count,
+                    who.display_name()
+                );
+            }
+        }
+    }
+
+    fn flush_protagonist(&mut self, g: &Game<'_>, who: Protagonist) -> Result<()> {
+        let (count, toml) = {
+            let loadout = self.bank.get(who);
+            (loadout.len(), serialize_loadout_toml(loadout))
+        };
+        g.write_mod_file(who.file_name(), toml.as_bytes())?;
+        self.bank.clear_dirty(who);
+        viper::log!(
+            "persistent-weapons: saved {} weapon(s) for {} -> {}",
+            count,
+            who.display_name(),
+            who.file_name()
+        );
+        Ok(())
+    }
+
+    fn flush_all_dirty(&mut self, g: &Game<'_>) {
+        for who in [Protagonist::Jason, Protagonist::Lucia] {
+            if self.bank.is_dirty(who) {
+                if let Err(e) = self.flush_protagonist(g, who) {
+                    viper::log!(
+                        "persistent-weapons: failed to flush {} loadout: {e}",
+                        who.display_name()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Identifies the current player protagonist if they are alive and safely in free roam.
+fn detect_safe_free_roam(g: &Game<'_>) -> Option<(Protagonist, usize, u32)> {
+    if g.cutscene_active() {
+        return None;
+    }
+    let me = g.player().ok()?;
+    if me.death_state().ok().is_some_and(|d| d.is_dead()) {
+        return None;
+    }
+    if me.health().unwrap_or(0) <= 0 {
+        return None;
+    }
+    let model = me.model().ok()?;
+    let who = Protagonist::from_model_hash(model.hash())?;
+    Some((who, me.entity().address(), me.entity().slot()))
+}
+
+/// Reads all carried weapons (and ammo) from the active player's RAGE9 inventory.
+///
+/// Walks `me.items()` directly so newly picked-up ground/enemy weapons are always caught,
+/// and also checks `me.weapon_in_hand()` as a fallback.
+fn snapshot_live_weapons(g: &Game<'_>) -> Result<Vec<SavedWeapon>> {
+    let me = g.player()?;
+    let mut out: Vec<SavedWeapon> = Vec::new();
+
+    if let Ok(items) = me.items() {
+        for (item, count) in items {
+            if count == 0 {
+                continue;
+            }
+            let hash = item.hash();
+            if !is_persistable_weapon(hash) {
+                continue;
+            }
+            let Some(info) = g.item_info(item) else {
+                continue;
+            };
+            if !info.is_weapon {
+                continue;
+            }
+            let w = Weapon::from_hash(hash);
+            if !me.has_weapon(w).unwrap_or(false) {
+                continue;
+            }
+            let ammo = if me.ammo_type(w).ok().flatten().is_some() {
+                me.ammo(w).unwrap_or(0)
+            } else {
+                0
+            };
+            let name = info.name.unwrap_or_default();
+            out.push(SavedWeapon::new(hash, ammo, name));
+        }
+    }
+
+    // Fallback: include the weapon in hand if it wasn't returned by `items()`.
+    if let Ok(Some(held)) = me.weapon_in_hand() {
+        let hash = held.hash();
+        if is_persistable_weapon(hash) && !out.iter().any(|w| w.hash == hash) {
+            let ammo = if me.ammo_type(held).ok().flatten().is_some() {
+                me.ammo(held).unwrap_or(0)
+            } else {
+                0
+            };
+            let name = g
+                .item_info(viper::items::Item::from_hash(hash))
+                .and_then(|i| i.name)
+                .unwrap_or_default();
+            out.push(SavedWeapon::new(hash, ammo, name));
+        }
+    }
+
+    Ok(out)
+}
+
+/// Starts a streaming-safe restore job for `who` by diffing saved vs live inventory.
+fn begin_restore_job(
+    g: &Game<'_>,
+    st: &mut State,
+    who: Protagonist,
+    ped_addr: usize,
+    ped_slot: u32,
+    manual: bool,
+) -> Result<()> {
+    let saved = st.bank.get(who).clone();
+    if saved.is_empty() {
+        if manual {
+            let _ = g.notify(&format!(
+                "No saved weapons for {} yet",
+                who.display_name()
+            ));
+        }
+        st.last_status = format!("{}: no saved loadout", who.display_name());
+        return Ok(());
+    }
+
+    let live = snapshot_live_weapons(g)?;
+    let diff = compute_restore_diff(&saved, &live, st.config.restore_ammo);
+    if diff.is_empty() {
+        if manual {
+            let _ = g.notify(&format!(
+                "{} already has all {} saved weapon(s)",
+                who.display_name(),
+                saved.len()
+            ));
+        }
+        st.last_status = format!("{}: all {} weapon(s) present", who.display_name(), saved.len());
+        return Ok(());
+    }
+
+    let previously_held = g
+        .player()
+        .ok()
+        .and_then(|me| me.weapon_in_hand().ok().flatten());
+
+    let mut pending_grants: Vec<PendingGrant> = Vec::with_capacity(diff.missing_weapons.len());
+    for sw in diff.missing_weapons {
+        pending_grants.push(PendingGrant {
+            weapon: Weapon::from_hash(sw.hash),
+            ammo: sw.ammo,
+            retries: 0,
+        });
+    }
+
+    let mut ammo_fixups: Vec<(Weapon, u32)> = Vec::with_capacity(diff.ammo_topups.len());
+    let mut immediate_topups = 0u32;
+    if let Ok(me) = g.player() {
+        for (hash, target_ammo) in diff.ammo_topups {
+            let w = Weapon::from_hash(hash);
+            if me.ammo_type(w).ok().flatten().is_some() && me.set_ammo(w, target_ammo).is_ok() {
+                immediate_topups += 1;
+            } else {
+                ammo_fixups.push((w, target_ammo));
+            }
+        }
+    }
+
+    if pending_grants.is_empty() {
+        if immediate_topups > 0 && (manual || st.config.notify) {
+            let _ = g.notify(&format!(
+                "Persistent Weapons: topped up ammo on {} weapon(s) for {}",
+                immediate_topups,
+                who.display_name()
+            ));
+        }
+        st.last_status = format!(
+            "{}: synced ({} saved)",
+            who.display_name(),
+            saved.len()
+        );
+        return Ok(());
+    }
+
+    st.last_status = format!(
+        "Restoring {} weapon(s) for {}...",
+        pending_grants.len(),
+        who.display_name()
+    );
+    st.restore_job = Some(RestoreJob {
+        protagonist: who,
+        ped_addr,
+        ped_slot,
+        previously_held,
+        pending_grants,
+        ammo_fixups,
+        granted_count: 0,
+        topup_count: immediate_topups,
+        manual,
+    });
+    Ok(())
+}
+
+/// Advances any in-progress streaming-safe restore job.
+fn step_restore_job(g: &Game<'_>, st: &mut State, who: Protagonist, ped_addr: usize, ped_slot: u32) {
+    let Some(mut job) = st.restore_job.take() else {
+        return;
+    };
+
+    // Abort cleanly if player switched ped/protagonist mid-restore.
+    if job.protagonist != who || job.ped_addr != ped_addr || job.ped_slot != ped_slot {
+        viper::log!(
+            "persistent-weapons: paused restore for {} (ped changed)",
+            job.protagonist.display_name()
+        );
+        return;
+    }
+
+    let Ok(me) = g.player() else {
+        st.restore_job = Some(job);
+        return;
+    };
+
+    let restore_ammo = st.config.restore_ammo;
+    let mut still_streaming: Vec<PendingGrant> = Vec::new();
+
+    for mut grant in job.pending_grants.drain(..) {
+        if grant.weapon == HANDS || grant.weapon == UNARMED {
+            continue;
+        }
+        if me.has_weapon(grant.weapon).unwrap_or(false) {
+            if restore_ammo && grant.ammo > 0 {
+                job.ammo_fixups.push((grant.weapon, grant.ammo));
+            }
+            continue;
+        }
+
+        let initial_ammo = if restore_ammo { grant.ammo.max(1) } else { 1 };
+        match me.give_weapon(grant.weapon, initial_ammo) {
+            Ok(()) => {
+                job.granted_count += 1;
+                if restore_ammo && grant.ammo > 0 {
+                    job.ammo_fixups.push((grant.weapon, grant.ammo));
+                }
+            }
+            Err(Error::ModelStreaming) => {
+                grant.retries = grant.retries.saturating_add(1);
+                if grant.retries < MAX_STREAM_RETRIES {
+                    still_streaming.push(grant);
+                } else {
+                    viper::log!(
+                        "persistent-weapons: timed out streaming weapon 0x{:08X}",
+                        grant.weapon.hash()
+                    );
+                }
+            }
+            Err(e) => {
+                viper::log!(
+                    "persistent-weapons: skipped weapon 0x{:08X}: {e}",
+                    grant.weapon.hash()
+                );
+            }
+        }
+    }
+
+    job.pending_grants = still_streaming;
+    if !job.pending_grants.is_empty() {
+        st.restore_job = Some(job);
+        return;
+    }
+
+    // All missing weapons have been requested! Schedule one post-settle ammo & holster pass.
+    let granted = job.granted_count;
+    let topups = job.topup_count;
+    let fixups = job.ammo_fixups;
+    let prev_held = job.previously_held;
+    let target_addr = job.ped_addr;
+    let target_slot = job.ped_slot;
+
+    if !fixups.is_empty() || granted > 0 {
+        g.after(AMMO_FIXUP_DELAY_MS, move |g| {
+            let Ok(me) = g.player() else {
+                return Ok(());
+            };
+            if me.entity().address() != target_addr || me.entity().slot() != target_slot {
+                return Ok(());
+            }
+            for &(w, ammo) in &fixups {
+                if me.has_weapon(w).unwrap_or(false) && me.ammo_type(w).ok().flatten().is_some() {
+                    let cur = me.ammo(w).unwrap_or(0);
+                    if cur < ammo {
+                        let _ = me.set_ammo(w, ammo);
+                    }
+                }
+            }
+            // Restore whatever the player was holding (or holster if unarmed) so auto-restore
+            // doesn't unexpectedly leave them brandishing a newly granted rifle.
+            if granted > 0 {
+                match prev_held {
+                    Some(w) if me.has_weapon(w).unwrap_or(false) => {
+                        let _ = me.select_weapon(w);
+                    }
+                    _ => {
+                        let _ = me.holster_weapon();
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+
+    st.last_status = format!(
+        "{}: restored {} weapon(s)",
+        who.display_name(),
+        granted
+    );
+    viper::log!(
+        "persistent-weapons: restored {} missing weapon(s) (+{} ammo top-ups) for {}",
+        granted,
+        topups,
+        who.display_name()
+    );
+
+    if (granted > 0 || topups > 0) && (job.manual || st.config.notify) {
+        let _ = g.notify(&format!(
+            "Persistent Weapons: restored {} weapon(s) for {}",
+            granted,
+            who.display_name()
+        ));
+    }
+}
+
+/// Manual action: exact snapshot of current protagonist's weapons, flushed immediately to disk.
+fn action_save_now(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<()> {
+    let mut st = state.borrow_mut();
+    st.ensure_disk_loaded(g);
+    let Some((who, _, _)) = detect_safe_free_roam(g) else {
+        let _ = g.notify("Persistent Weapons: switch to Jason or Lucia in free roam first");
+        return Ok(());
+    };
+    let live = snapshot_live_weapons(g)?;
+    let count = live.len();
+    st.bank.get_mut(who).replace_from_snapshot(&live);
+    st.flush_protagonist(g, who)?;
+    st.last_status = format!("{}: saved {} weapon(s)", who.display_name(), count);
+    let _ = g.notify(&format!(
+        "Persistent Weapons: saved {} weapon(s) for {}",
+        count,
+        who.display_name()
+    ));
+    Ok(())
+}
+
+/// Manual action: restore saved loadout for the active protagonist immediately.
+fn action_restore_now(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<()> {
+    let mut st = state.borrow_mut();
+    st.ensure_disk_loaded(g);
+    let Some((who, ped_addr, ped_slot)) = detect_safe_free_roam(g) else {
+        let _ = g.notify("Persistent Weapons: switch to Jason or Lucia in free roam first");
+        return Ok(());
+    };
+    *st.pending_restore_mut(who) = None;
+    begin_restore_job(g, &mut st, who, ped_addr, ped_slot, true)?;
+    step_restore_job(g, &mut st, who, ped_addr, ped_slot);
+    Ok(())
+}
+
+/// Manual action: clear saved loadout for the active protagonist and remove/reset its file.
+fn action_clear_saved(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<()> {
+    let mut st = state.borrow_mut();
+    st.ensure_disk_loaded(g);
+    let who = detect_safe_free_roam(g)
+        .map(|(w, _, _)| w)
+        .or(st.active_protagonist)
+        .unwrap_or(Protagonist::Jason);
+    st.bank.get_mut(who).clear();
+    st.bank.clear_dirty(who);
+    let _ = g.delete_mod_file(who.file_name());
+    st.last_status = format!("{}: cleared saved loadout", who.display_name());
+    viper::log!(
+        "persistent-weapons: cleared saved loadout for {}",
+        who.display_name()
+    );
+    let _ = g.notify(&format!(
+        "Persistent Weapons: cleared saved loadout for {}",
+        who.display_name()
+    ));
+    Ok(())
+}
+
+/// Main 500ms background tick: drives restore queue, watches inventory, and flushes debounced saves.
+fn tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
+    let mut st = state.borrow_mut();
+    st.tick_ms = st.tick_ms.saturating_add(POLL_MS);
+    st.ensure_disk_loaded(g);
+
+    // 1. Flush any debounced dirty files even if player is momentarily in a cutscene.
+    let now = st.tick_ms;
+    let debounce = st.config.debounce_ms;
+    for who in [Protagonist::Jason, Protagonist::Lucia] {
+        if st.bank.should_flush(who, now, debounce) {
+            if let Err(e) = st.flush_protagonist(g, who) {
+                viper::log!(
+                    "persistent-weapons: debounced save failed for {}: {e}",
+                    who.display_name()
+                );
+            }
+        }
+    }
+
+    // 2. Only inspect/mutate weapons when safely in free roam as Jason or Lucia.
+    let Some((who, ped_addr, ped_slot)) = detect_safe_free_roam(g) else {
+        return Ok(Flow::Continue);
+    };
+
+    // Detect protagonist change (e.g. character switch) if no event fired yet.
+    if st.active_protagonist != Some(who) {
+        st.active_protagonist = Some(who);
+        if st.config.auto_restore && st.config.persist_enabled_for(who) {
+            let delay = st.config.restore_delay_ms;
+            st.schedule_restore(who, delay);
+        }
+    }
+
+    // 3. Advance active restore job if one is running.
+    if st.restore_job.is_some() {
+        step_restore_job(g, &mut st, who, ped_addr, ped_slot);
+        return Ok(Flow::Continue);
+    }
+
+    // 4. Trigger pending post-load/post-spawn auto-restore once settle delay elapses.
+    if let Some(ready_at) = *st.pending_restore_mut(who) {
+        if now >= ready_at {
+            *st.pending_restore_mut(who) = None;
+            if st.config.auto_restore && st.config.persist_enabled_for(who) {
+                if let Err(e) = begin_restore_job(g, &mut st, who, ped_addr, ped_slot, false) {
+                    viper::log!(
+                        "persistent-weapons: auto-restore error for {}: {e}",
+                        who.display_name()
+                    );
+                } else {
+                    step_restore_job(g, &mut st, who, ped_addr, ped_slot);
+                }
+            }
+        }
+        // Do not overwrite saved loadout while auto-restore is still pending!
+        return Ok(Flow::Continue);
+    }
+
+    // 5. Continuous watcher: merge any newly picked-up weapons or ammo changes.
+    if st.config.persist_enabled_for(who) {
+        if let Ok(live) = snapshot_live_weapons(g) {
+            if st.bank.get_mut(who).merge_from_live(&live) {
+                st.bank.mark_dirty(who, now);
+                st.last_status = format!(
+                    "{}: {} weapon(s) tracked",
+                    who.display_name(),
+                    st.bank.get(who).len()
+                );
+            }
+        }
+    }
+
+    Ok(Flow::Continue)
+}
+
+struct PersistentWeaponsMenu {
+    state: Rc<RefCell<State>>,
+}
+
+impl PersistentWeaponsMenu {
+    fn build_rows(&self, g: &Game<'_>) -> Vec<Row> {
+        let mut st = self.state.borrow_mut();
+        st.ensure_disk_loaded(g);
+
+        let active_name = detect_safe_free_roam(g)
+            .map(|(w, _, _)| w.display_name())
+            .or_else(|| st.active_protagonist.map(|w| w.display_name()))
+            .unwrap_or("None");
+        let jason_n = st.bank.get(Protagonist::Jason).len();
+        let lucia_n = st.bank.get(Protagonist::Lucia).len();
+        let dirty_tag = if st.bank.is_dirty(Protagonist::Jason)
+            || st.bank.is_dirty(Protagonist::Lucia)
+        {
+            " (saving...)"
+        } else {
+            ""
+        };
+
+        alloc::vec![
+            Row::toggle("Auto-Restore on Load / Crash", st.config.auto_restore)
+                .description("Automatically restores missing saved weapons once safely spawned in free roam"),
+            Row::toggle("Persist Jason's Weapons", st.config.persist_jason)
+                .description("Track and persist Jason's picked-up and carried weapons (jason_weapons.toml)"),
+            Row::toggle("Persist Lucia's Weapons", st.config.persist_lucia)
+                .description("Track and persist Lucia's picked-up and carried weapons (lucia_weapons.toml)"),
+            Row::toggle("Restore Ammo Counts", st.config.restore_ammo)
+                .description("Top up restored weapons to their saved round count (never reduces ammo)"),
+            Row::toggle("On-Screen Notifications", st.config.notify)
+                .description("Show a brief notification when weapons are restored"),
+            Row::action("Save Current Loadout Now")
+                .detail(active_name)
+                .description("Immediately snapshot the active protagonist's exact current weapons to disk"),
+            Row::action("Restore Saved Loadout")
+                .detail(active_name)
+                .description("Immediately restore any missing saved weapons for the active protagonist"),
+            Row::action("Clear Saved Loadout")
+                .detail(active_name)
+                .description("Erase the saved weapon loadout file for the active protagonist"),
+            Row::action(format!(
+                "Saved: Jason {jason_n} | Lucia {lucia_n}{dirty_tag}"
+            ))
+            .detail(&st.last_status)
+            .description("Live per-protagonist saved weapon counts and watcher status"),
+        ]
+    }
+
+    fn build_main(&self, g: &Game<'_>) -> Page {
+        Page::new(PAGE_MAIN, "Persistent Weapons", self.build_rows(g))
+    }
+
+    fn refresh_main(&self, g: &Game<'_>, menu: &mut Menu) {
+        let rows = self.build_rows(g);
+        if let Some(page) = menu.page_mut() {
+            page.set_rows(rows);
+        }
+    }
+}
+
+impl MenuHandler for PersistentWeaponsMenu {
+    fn open(&mut self, g: &Game<'_>) -> Result<Page> {
+        Ok(self.build_main(g))
+    }
+
+    fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
+        match event {
+            Event::Toggled {
+                page: PAGE_MAIN,
+                row,
+                on,
+            } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    match row {
+                        ROW_AUTO_RESTORE => st.config.auto_restore = on,
+                        ROW_PERSIST_JASON => st.config.persist_jason = on,
+                        ROW_PERSIST_LUCIA => st.config.persist_lucia = on,
+                        ROW_RESTORE_AMMO => st.config.restore_ammo = on,
+                        ROW_NOTIFY => st.config.notify = on,
+                        _ => {}
+                    }
+                    st.save_settings(g);
+                }
+                self.refresh_main(g, menu);
+            }
+            Event::Selected {
+                page: PAGE_MAIN,
+                row: ROW_SAVE_NOW,
+            } => {
+                let _ = action_save_now(g, &self.state);
+                self.refresh_main(g, menu);
+            }
+            Event::Selected {
+                page: PAGE_MAIN,
+                row: ROW_RESTORE_NOW,
+            } => {
+                let _ = action_restore_now(g, &self.state);
+                self.refresh_main(g, menu);
+            }
+            Event::Selected {
+                page: PAGE_MAIN,
+                row: ROW_CLEAR_SAVED,
+            } => {
+                let _ = action_clear_saved(g, &self.state);
+                self.refresh_main(g, menu);
+            }
+            Event::Selected {
+                page: PAGE_MAIN,
+                row: ROW_STATUS,
+            } => {
+                self.refresh_main(g, menu);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
 
 fn register(m: &mut Mod) {
-    m.description("Endless stamina on a hotkey: the VIper mod template.");
+    m.author("VIper").description(
+        "Automatically persists Jason & Lucia's carried and picked-up weapons and ammo across game crashes and reloads.",
+    );
 
-    // The key the player actually uses: their `[keys] toggle = "..."` binding, else the default.
-    // Read it once here so every message names the right key.
-    let key: String = m.key_setting(ACTION).unwrap_or(DEFAULT_KEY).to_string();
+    let state = Rc::new(RefCell::new(State::new()));
 
-    // When the player is in the game: put back what was saved last time.
-    m.on_start(|g| {
-        if enabled(g) {
-            apply(g, true)?;
+    // Standardized Mod Menu (auto-assigned in VIper Launcher -> Key Bindings; no hardcoded F-key).
+    m.mod_menu(PersistentWeaponsMenu {
+        state: state.clone(),
+    });
+
+    // Optional rebindable quick actions (unbound by default).
+    let s_save = state.clone();
+    m.unbound_action("save_loadout", move |g| action_save_now(g, &s_save));
+
+    let s_restore = state.clone();
+    m.unbound_action("restore_loadout", move |g| action_restore_now(g, &s_restore));
+
+    // Startup: load settings + per-protagonist TOML files, schedule initial restore, start 500ms watcher.
+    let s_start = state.clone();
+    m.on_start(move |g| {
+        {
+            let mut st = s_start.borrow_mut();
+            st.load_settings(g);
+            st.ensure_disk_loaded(g);
+            let delay = st.config.restore_delay_ms;
+            if st.config.auto_restore {
+                if st.config.persist_jason {
+                    st.schedule_restore(Protagonist::Jason, delay);
+                }
+                if st.config.persist_lucia {
+                    st.schedule_restore(Protagonist::Lucia, delay);
+                }
+            }
+        }
+        let s_tick = s_start.clone();
+        g.every(POLL_MS, move |g| tick(g, &s_tick));
+        Ok(())
+    });
+
+    // Game events: schedule restore on spawn or character switch.
+    let s_evt = state.clone();
+    m.on_game_event(move |g, ev| {
+        let mut st = s_evt.borrow_mut();
+        st.ensure_disk_loaded(g);
+        let delay = st.config.restore_delay_ms;
+        match ev {
+            GameEvent::PlayerSpawned { ped } => {
+                if let Ok(model) = ped.model() {
+                    if let Some(who) = Protagonist::from_model_hash(model.hash()) {
+                        st.active_protagonist = Some(who);
+                        if st.config.auto_restore && st.config.persist_enabled_for(who) {
+                            st.schedule_restore(who, delay);
+                        }
+                    }
+                }
+            }
+            GameEvent::PlayerModelChanged { to, .. } => {
+                if let Some(who) = Protagonist::from_model_hash(to.hash()) {
+                    st.active_protagonist = Some(who);
+                    if st.config.auto_restore && st.config.persist_enabled_for(who) {
+                        st.schedule_restore(who, delay);
+                    }
+                }
+            }
+            _ => {}
         }
         Ok(())
     });
 
-    // The hotkey. Its default is Ctrl+Shift+T; `[keys] toggle = "none"` unbinds it.
-    m.action(ACTION, Chord::new(Key::T).ctrl().shift(), move |g| {
-        let on = !enabled(g);
-        apply(g, on)?;
-
-        // Remember the choice: written to the mod's settings.toml, read again on the next start.
-        let settings = g.settings();
-        settings.set(SETTING, on)?;
-        settings.save()?;
-
-        // NPC speech (uncomment to try): the nearest ped answers in a bubble over their head (or on
-        // the subtitle line when out of sight). VIper draws, times and clears it; see "NPC speech"
-        // in docs/writing-a-mod.md.
-        // if let Ok(ped) = g.closest_ped(10.0) {
-        //     let _ = viper::speech::say(g, &ped, "Show-off.", viper::speech::SayOpts::new().name("Stranger"));
-        // }
-
-        let state = if on { "on" } else { "off" };
-        g.notify(&format!("Endless stamina {state}. Press {key} to switch it."))
+    // Clean hot-reload / shutdown: flush any pending debounced changes to disk immediately.
+    let s_unload = state.clone();
+    m.on_unload(move |g| {
+        s_unload.borrow_mut().flush_all_dirty(g);
+        Ok(())
     });
-
-    // Leave the game as we found it when a rebuilt copy replaces this one (hot reload).
-    m.on_unload(|g| apply(g, false));
-}
-
-/// Whether the feature is switched on (off until the player turns it on).
-fn enabled(g: &Game<'_>) -> bool {
-    g.settings().get_bool(SETTING).unwrap_or(false)
-}
-
-/// The feature itself. VIper keeps it applied (across deaths and character switches) until it is
-/// switched off.
-fn apply(g: &Game<'_>, on: bool) -> Result<()> {
-    g.player()?.set_infinite_stamina(on)
 }

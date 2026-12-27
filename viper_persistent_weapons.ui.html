@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Persistent Weapons — Settings</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --fg: #f4f6fb;
+      --muted: #9aa3b2;
+      --card: rgba(255, 255, 255, 0.05);
+      --border: rgba(255, 255, 255, 0.12);
+      --accent: #38bdf8;
+      --ok: #34d399;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      background: transparent;
+      color: var(--fg);
+      font: 14px/1.45 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    h2 {
+      margin: 0 0 10px;
+      font-size: 16px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 6px 0;
+    }
+    .row + .row {
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .row label { flex: 1; }
+    .hint {
+      color: var(--muted);
+      font-size: 12px;
+      display: block;
+      font-weight: 400;
+    }
+    input[type="number"] {
+      background: rgba(0, 0, 0, 0.35);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+      width: 96px;
+      text-align: right;
+    }
+    input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: rgba(56, 189, 248, 0.16);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 4px;
+    }
+    button {
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:hover {
+      background: rgba(56, 189, 248, 0.22);
+      border-color: var(--accent);
+    }
+    .status {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 8px;
+    }
+    .status.ok { color: var(--ok); }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>
+      <span>Persistence &amp; Auto-Restore</span>
+      <span class="pill">Crash-Safe TOML</span>
+    </h2>
+    <div class="row">
+      <label>
+        Auto-Restore on Load / After Crash
+        <span class="hint">Automatically restores missing saved weapons once safely spawned in free roam.</span>
+      </label>
+      <input id="auto_restore" type="checkbox" checked />
+    </div>
+    <div class="row">
+      <label>
+        Persist Jason's Weapons
+        <span class="hint">Track and save Jason's picked-up and carried guns separately (jason_weapons.toml).</span>
+      </label>
+      <input id="persist_jason" type="checkbox" checked />
+    </div>
+    <div class="row">
+      <label>
+        Persist Lucia's Weapons
+        <span class="hint">Track and save Lucia's picked-up and carried guns separately (lucia_weapons.toml).</span>
+      </label>
+      <input id="persist_lucia" type="checkbox" checked />
+    </div>
+    <div class="row">
+      <label>
+        Restore Ammo Counts
+        <span class="hint">Tops up each restored weapon to its saved round count (never reduces existing ammo).</span>
+      </label>
+      <input id="restore_ammo" type="checkbox" checked />
+    </div>
+    <div class="row">
+      <label>
+        On-Screen Notifications
+        <span class="hint">Show a brief HUD notice when weapons are restored after load or crash.</span>
+      </label>
+      <input id="notify" type="checkbox" checked />
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Timing &amp; Disk Safety</h2>
+    <div class="row">
+      <label>
+        Save Debounce (ms)
+        <span class="hint">Wait this long after the last pickup or ammo change before writing to disk (500–15000 ms).</span>
+      </label>
+      <input id="debounce_ms" type="number" min="500" max="15000" step="250" value="2000" />
+    </div>
+    <div class="row">
+      <label>
+        Post-Spawn Restore Delay (ms)
+        <span class="hint">Wait this long after spawning in free roam before restoring missing guns (500–15000 ms).</span>
+      </label>
+      <input id="restore_delay_ms" type="number" min="500" max="15000" step="250" value="2500" />
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>In-Game Menu &amp; Manual Controls</h2>
+    <p class="hint" style="margin: 0 0 8px;">
+      Open the <strong>Persistent Weapons</strong> menu in-game using your assigned key in
+      <strong>Key Bindings</strong> to view live saved weapon counts for Jason &amp; Lucia,
+      or trigger <strong>Save Current Loadout Now</strong>, <strong>Restore Saved Loadout</strong>,
+      and <strong>Clear Saved Loadout</strong>.
+    </p>
+    <div class="actions">
+      <button id="btn_defaults" type="button">Reset Settings to Defaults</button>
+    </div>
+    <div id="status" class="status">Ready.</div>
+  </div>
+
+  <script>
+    const DEFAULTS = {
+      auto_restore: true,
+      persist_jason: true,
+      persist_lucia: true,
+      restore_ammo: true,
+      notify: true,
+      debounce_ms: 2000,
+      restore_delay_ms: 2500,
+    };
+
+    let currentConfig = { keys: {}, mod: {} };
+    const statusEl = document.getElementById('status');
+
+    function setStatus(text, ok = false) {
+      statusEl.textContent = text;
+      statusEl.className = ok ? 'status ok' : 'status';
+    }
+
+    function parseBool(v, fallback) {
+      if (typeof v === 'boolean') return v;
+      if (typeof v === 'string') {
+        const s = v.trim().toLowerCase();
+        if (['true', '1', 'yes', 'on'].includes(s)) return true;
+        if (['false', '0', 'no', 'off'].includes(s)) return false;
+      }
+      return fallback;
+    }
+
+    function parseIntClamped(v, fallback, min, max) {
+      const n = Number.parseInt(String(v ?? ''), 10);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.min(max, Math.max(min, n));
+    }
+
+    function populate(parsed) {
+      currentConfig = parsed && typeof parsed === 'object' ? parsed : { keys: {}, mod: {} };
+      const mod = currentConfig.mod || {};
+      document.getElementById('auto_restore').checked = parseBool(mod.auto_restore, DEFAULTS.auto_restore);
+      document.getElementById('persist_jason').checked = parseBool(mod.persist_jason, DEFAULTS.persist_jason);
+      document.getElementById('persist_lucia').checked = parseBool(mod.persist_lucia, DEFAULTS.persist_lucia);
+      document.getElementById('restore_ammo').checked = parseBool(mod.restore_ammo, DEFAULTS.restore_ammo);
+      document.getElementById('notify').checked = parseBool(mod.notify, DEFAULTS.notify);
+      document.getElementById('debounce_ms').value = parseIntClamped(mod.debounce_ms, DEFAULTS.debounce_ms, 500, 15000);
+      document.getElementById('restore_delay_ms').value = parseIntClamped(mod.restore_delay_ms, DEFAULTS.restore_delay_ms, 500, 15000);
+    }
+
+    async function saveNow() {
+      const mod = Object.assign({}, currentConfig.mod || {}, {
+        auto_restore: document.getElementById('auto_restore').checked,
+        persist_jason: document.getElementById('persist_jason').checked,
+        persist_lucia: document.getElementById('persist_lucia').checked,
+        restore_ammo: document.getElementById('restore_ammo').checked,
+        notify: document.getElementById('notify').checked,
+        debounce_ms: parseIntClamped(document.getElementById('debounce_ms').value, DEFAULTS.debounce_ms, 500, 15000),
+        restore_delay_ms: parseIntClamped(document.getElementById('restore_delay_ms').value, DEFAULTS.restore_delay_ms, 500, 15000),
+      });
+      currentConfig = Object.assign({}, currentConfig, { mod });
+      if (window.viperMod && typeof window.viperMod.saveParsed === 'function') {
+        await window.viperMod.saveParsed(currentConfig);
+        setStatus('Settings saved.', true);
+      } else {
+        setStatus('Preview mode (window.viperMod unavailable).');
+      }
+    }
+
+    for (const id of Object.keys(DEFAULTS)) {
+      const el = document.getElementById(id);
+      el.addEventListener('change', () => { saveNow().catch((e) => setStatus('Save failed: ' + e)); });
+    }
+
+    document.getElementById('btn_defaults').addEventListener('click', () => {
+      populate({ keys: currentConfig.keys || {}, mod: Object.assign({}, DEFAULTS) });
+      saveNow().catch((e) => setStatus('Save failed: ' + e));
+    });
+
+    (async function init() {
+      if (window.viperMod) {
+        if (typeof window.viperMod.onConfig === 'function') {
+          window.viperMod.onConfig(async () => {
+            const parsed = await window.viperMod.getParsed();
+            populate(parsed);
+          });
+        }
+        const parsed = await window.viperMod.getParsed();
+        populate(parsed);
+      } else {
+        populate({ keys: {}, mod: DEFAULTS });
+      }
+    })();
+  </script>
+</body>
+</html>
