@@ -11,19 +11,26 @@ pub const CURRENCY_CASH_HASH: u32 = 0x7C40_7083;
 /// Known carried duffel / stash bag container hashes (container items, NOT stackable consumables).
 pub const KNOWN_STASH_BAG_HASHES: &[u32] = &[0x0F8B_3AA4, 0x8C70_3474];
 
-/// Returns `true` if a non-weapon, non-cash item's display name looks like a carried stash/duffel bag.
+/// Returns `true` if a non-weapon, non-cash item's display name looks like a carried stash/duffel/backpack bag.
 pub fn is_stash_bag_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.contains("duffel")
+    lower.contains("backpack")
+        || lower.contains("rucksack")
+        || lower.contains("satchel")
+        || lower.contains("duffel")
         || lower.contains("duffle")
         || lower.contains("stash bag")
         || lower.contains("loot bag")
+        || lower.contains("gym bag")
+        || lower.contains("sports bag")
 }
-/// Returns `true` if `hash` is a safe stackable bag-loot item (never cash, weapons, or bag containers).
+
+/// Returns `true` if `hash` is a valid loot/cash item stored inside `BAG_LOOT_SLOT` (`0xE2F17C38`).
+/// Excludes weapons and nested bag containers; allows `CURRENCY_CASH` and robbery loot items
+/// because `stash_bag.rs` strictly filters to children inside `BAG_LOOT_SLOT`.
 #[inline]
 pub fn is_safe_bag_loot_item(hash: u32) -> bool {
     hash != 0
-        && hash != CURRENCY_CASH_HASH
         && hash != WEAPON_UNARMED_HASH
         && hash != WEAPON_HANDS_HASH
         && !KNOWN_STASH_BAG_HASHES.contains(&hash)
@@ -1130,6 +1137,8 @@ mod tests {
         assert!(compute_bag_restore_diff(&saved, &[]).is_empty());
         assert!(is_stash_bag_name("Duffel Bag"));
         assert!(is_stash_bag_name("Robbery Stash Bag"));
+        assert!(is_stash_bag_name("Tactical Backpack"));
+        assert!(is_stash_bag_name("Canvas Rucksack"));
         assert!(!is_stash_bag_name("Body Armor"));
         assert!(!is_stash_bag_name("Cash"));
     }
@@ -1137,10 +1146,11 @@ mod tests {
     #[test]
     fn stash_bag_toml_roundtrip_merge_and_restore_diff() {
         let mut loadout = SavedLoadout::empty(Protagonist::Jason);
-        let mut bag = SavedBag::new(0x0F8B_3AA4, "Duffel Bag");
+        let mut bag = SavedBag::new(0x0F8B_3AA4, "Backpack");
         bag.items = vec![
             SavedBagItem::new(0x961E_DE90, 7, "Jewelry"),
             SavedBagItem::new(0xF0C2_1B48, 6, "Precious Jewelry"),
+            SavedBagItem::new(CURRENCY_CASH_HASH, 12_000, "Cash"),
         ];
         assert!(loadout.merge_bags_from_live(&[bag.clone()]));
         assert_eq!(loadout.bag_len(), 1);
@@ -1149,7 +1159,7 @@ mod tests {
         assert!(!loadout.merge_bags_from_live(&[]));
         assert_eq!(loadout.bag_len(), 1);
 
-        // TOML roundtrip preserves stash bags and nested loot items cleanly.
+        // TOML roundtrip preserves stash bags, nested loot items, and 12k bag cash cleanly.
         let toml = serialize_loadout_toml(&loadout);
         assert!(toml.contains("[[stash_bag]]"));
         assert!(toml.contains("[[stash_bag_item]]"));
@@ -1157,34 +1167,41 @@ mod tests {
         let parsed = parse_loadout_toml(Protagonist::Lucia, &toml);
         assert_eq!(parsed, loadout);
 
-        // Crash with bag completely lost -> records missing bag, and filters out cash/containers from loot.
-        let mut bag_with_cash = SavedBag::new(0x0F8B_3AA4, "Duffel Bag");
-        bag_with_cash.items = vec![
-            SavedBagItem::new(CURRENCY_CASH_HASH, 15_000, "Cash"),
+        // Nested bag containers are still filtered out, while bag-slot cash (12k) & loot are kept.
+        let mut bag_with_nested = SavedBag::new(0x0F8B_3AA4, "Backpack");
+        bag_with_nested.items = vec![
+            SavedBagItem::new(CURRENCY_CASH_HASH, 12_000, "Cash"),
             SavedBagItem::new(0x0F8B_3AA4, 1, "Nested Bag"),
             SavedBagItem::new(0x961E_DE90, 7, "Jewelry"),
         ];
-        bag_with_cash.normalize();
-        assert_eq!(bag_with_cash.items.len(), 1);
-        assert_eq!(bag_with_cash.items[0].hash, 0x961E_DE90);
+        bag_with_nested.normalize();
+        assert_eq!(bag_with_nested.items.len(), 2);
 
         let diff_lost = compute_bag_restore_diff(&parsed, &[]);
         assert_eq!(diff_lost.missing_bags.len(), 1);
         assert_eq!(diff_lost.missing_bags[0].hash, 0x0F8B_3AA4);
         assert_eq!(
             diff_lost.missing_loot,
-            vec![(0x961E_DE90, 7), (0xF0C2_1B48, 6)]
+            vec![
+                (CURRENCY_CASH_HASH, 12_000),
+                (0x961E_DE90, 7),
+                (0xF0C2_1B48, 6),
+            ]
         );
 
-        // Bag still carried, but partial loot lost (had 3 Jewelry instead of 7, 6 Precious Jewelry intact).
-        let mut partial_live = SavedBag::new(0x0F8B_3AA4, "Duffel Bag");
+        // Bag still carried, but partial loot & cash lost.
+        let mut partial_live = SavedBag::new(0x0F8B_3AA4, "Backpack");
         partial_live.items = vec![
             SavedBagItem::new(0x961E_DE90, 3, "Jewelry"),
             SavedBagItem::new(0xF0C2_1B48, 8, "Precious Jewelry"),
+            SavedBagItem::new(CURRENCY_CASH_HASH, 2_000, "Cash"),
         ];
         let diff_partial = compute_bag_restore_diff(&parsed, &[partial_live]);
         assert!(diff_partial.missing_bags.is_empty());
-        // Only tops up missing 4 Jewelry; never lowers Precious Jewelry (8 > 6).
-        assert_eq!(diff_partial.missing_loot, vec![(0x961E_DE90, 4)]);
+        // Only tops up missing 10k cash + 4 Jewelry; never lowers Precious Jewelry (8 > 6).
+        assert_eq!(
+            diff_partial.missing_loot,
+            vec![(CURRENCY_CASH_HASH, 10_000), (0x961E_DE90, 4)]
+        );
     }
 }

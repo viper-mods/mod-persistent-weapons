@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.0-beta.5
+
+- Added **backpack / rucksack / satchel / gym bag / sports bag** name matching alongside duffel/stash bags for reliable unarmed detection.
+- Enabled persisting and restoring **bag-slot cash (`BAG_LOOT_SLOT = 0xE2F17C38`)** and large loot stacks (>10,000, chunked cleanly in 10k increments) so carried backpacks with cash (e.g. 12k) survive save reloads and crashes without ever touching wallet/bank cash.
+
 ## v0.1.0-beta.4
 
 - **Fixed Save-Reload & Stash Bag Persistence**:

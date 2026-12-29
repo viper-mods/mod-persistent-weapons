@@ -47,6 +47,7 @@ const BAG_SETTLE_DELAY_MS: u64 = 850;
 /// clears or re-hydrates the ped's inventory right after Pass 1.
 const VERIFY_RESTORE_EXTRA_MS: u64 = 3_500;
 const MAX_STREAM_RETRIES: u8 = 20;
+const MAX_BAG_LOOT_RESTORE_PER_ITEM: u32 = 200_000;
 
 const PAGE_MAIN: u32 = 0;
 
@@ -410,15 +411,17 @@ fn restore_stash_bags_for(
                 if !model::is_safe_bag_loot_item(hash) {
                     continue;
                 }
-                let count = delta.min(MAX_ITEM_GIVE_COUNT);
-                if count == 0 {
-                    continue;
-                }
-                if let Err(e) = me.give_item(Item::from_hash(hash), count) {
-                    viper::log!(
-                        "persistent-weapons: stash bag loot 0x{:08X} x{count} skipped: {e}",
-                        hash
-                    );
+                let mut remaining = delta.min(MAX_BAG_LOOT_RESTORE_PER_ITEM);
+                while remaining > 0 {
+                    let chunk = remaining.min(MAX_ITEM_GIVE_COUNT);
+                    if let Err(e) = me.give_item(Item::from_hash(hash), chunk) {
+                        viper::log!(
+                            "persistent-weapons: stash bag loot 0x{:08X} x{chunk} skipped: {e}",
+                            hash
+                        );
+                        break;
+                    }
+                    remaining -= chunk;
                 }
             }
             Ok(())
