@@ -11,7 +11,8 @@ use viper::items::Item;
 use viper::Game;
 
 use crate::model::{
-    is_safe_bag_loot_item, Protagonist, SavedBag, SavedBagItem, KNOWN_STASH_BAG_HASHES,
+    is_safe_bag_loot_item, is_stash_bag_name, Protagonist, SavedBag, SavedBagItem,
+    CURRENCY_CASH_HASH, KNOWN_STASH_BAG_HASHES,
 };
 
 // Verified GTA VI 1.0.2.1 native hashes.
@@ -188,23 +189,50 @@ fn item_display_name(g: &Game<'_>, hash: u32) -> String {
 
 /// Snapshots all carried stash / duffel bags and their loot contents for `who`.
 ///
-/// Uses the verified read-only GTA VI inventory tree first (exact ownership + bag loot items),
-/// and falls back to `me.item_count` for known stash-bag hashes if tree anchoring is unavailable.
+/// Uses the verified read-only GTA VI inventory tree first (exact ownership + bag loot items in
+/// `BAG_LOOT_SLOT`), and also checks `me.item_count` / `me.items()` for known stash-bag hashes
+/// and stash/duffel bag item names so carried bags are detected even while unarmed.
 pub fn snapshot_carried_stash_bags(g: &Game<'_>, who: Protagonist) -> Vec<SavedBag> {
-    if let Some(bags) = snapshot_via_inventory_tree(g, who) {
-        return bags;
-    }
+    let mut out = snapshot_via_inventory_tree(g, who).unwrap_or_default();
 
-    // Safe read-only fallback: check known verified stash bag hashes directly.
     let Ok(me) = g.player() else {
-        return Vec::new();
+        return out;
     };
-    let mut out = Vec::new();
+
+    // Always check known verified stash bag hashes directly (works even while unarmed).
     for &bag_hash in KNOWN_STASH_BAG_HASHES {
+        if out.iter().any(|b| b.hash == bag_hash) {
+            continue;
+        }
         if me.item_count(Item::from_hash(bag_hash)).unwrap_or(0) > 0 {
             out.push(SavedBag::new(bag_hash, item_display_name(g, bag_hash)));
         }
     }
+
+    // Also detect any other non-weapon, non-cash carried duffel/stash bag item in `me.items()`.
+    if let Ok(items) = me.items() {
+        for (item, count) in items {
+            let hash = item.hash();
+            if count == 0 || hash == 0 || hash == CURRENCY_CASH_HASH {
+                continue;
+            }
+            if out.iter().any(|b| b.hash == hash) {
+                continue;
+            }
+            let Some(info) = g.item_info(item) else {
+                continue;
+            };
+            if info.is_weapon {
+                continue;
+            }
+            if let Some(name) = info.name {
+                if is_stash_bag_name(&name) {
+                    out.push(SavedBag::new(hash, name));
+                }
+            }
+        }
+    }
+
     out
 }
 

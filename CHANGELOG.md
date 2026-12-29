@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.0-beta.4
+
+- **Fixed Save-Reload & Stash Bag Persistence**:
+  - Added `(ped_addr, ped_slot)` tracking + a 2-pass post-reload verification check (+3.5s after Pass 1) so **in-game save reloads** for the same protagonist reliably trigger restoration even if save-load scripts hydrate/clear ped inventory a few seconds after spawn.
+  - Restored **Persist Carried Stash Bags** (`persist_stash_bags`, ON by default) with safe one-shot bag restoration (`item_count == 0` guard + post-settle diagnostic logging), strict `CURRENCY_CASH` (`0x7C407083`) exclusion, strict `BAG_LOOT_SLOT` (`0xE2F17C38`) filtering, and unarmed bag detection via `me.items()` name/hash matching.
+  - Added clear diagnostic logs in `viper_persistent_weapons.log` for loaded/saved bag counts, save-reload triggers, bag grant results, and post-settle bag counts.
+
 ## v0.1.0-beta.3
 
 - **CRITICAL FIX (Pickup & Cash Transaction Safety)**:

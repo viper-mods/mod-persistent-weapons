@@ -40,8 +40,12 @@ use stash_bag::snapshot_carried_stash_bags;
 viper::register!(register);
 
 const POLL_MS: u64 = 500;
-const BAG_SCAN_INTERVAL_MS: u64 = 5_000;
+const BAG_SCAN_INTERVAL_MS: u64 = 3_000;
 const AMMO_FIXUP_DELAY_MS: u64 = 700;
+const BAG_SETTLE_DELAY_MS: u64 = 850;
+/// Follow-up verification pass after a spawn/save-reload in case the game's save-load script
+/// clears or re-hydrates the ped's inventory right after Pass 1.
+const VERIFY_RESTORE_EXTRA_MS: u64 = 3_500;
 const MAX_STREAM_RETRIES: u8 = 20;
 
 const PAGE_MAIN: u32 = 0;
@@ -84,9 +88,15 @@ struct State {
     tick_ms: u64,
     last_bag_scan_ms: u64,
     active_protagonist: Option<Protagonist>,
-    /// Set to `Some(ready_at_ms)` when a protagonist needs a post-spawn auto-restore check.
+    /// Tracks `(ped_addr, ped_slot)` so in-game save reloads for the SAME protagonist
+    /// immediately trigger a fresh post-reload restore pass.
+    last_ped: Option<(usize, u32)>,
+    /// Set to `Some(ready_at_ms)` when a protagonist needs a post-spawn/save-reload auto-restore check.
     pending_restore_jason: Option<u64>,
     pending_restore_lucia: Option<u64>,
+    /// Optional second verification pass after save-reload in case save scripts overwrite Pass 1.
+    verify_restore_jason: Option<u64>,
+    verify_restore_lucia: Option<u64>,
     restore_job: Option<RestoreJob>,
     last_status: String,
 }
@@ -100,8 +110,11 @@ impl State {
             tick_ms: 0,
             last_bag_scan_ms: 0,
             active_protagonist: None,
+            last_ped: None,
             pending_restore_jason: None,
             pending_restore_lucia: None,
+            verify_restore_jason: None,
+            verify_restore_lucia: None,
             restore_job: None,
             last_status: String::from("Waiting for free roam"),
         }
@@ -114,9 +127,17 @@ impl State {
         }
     }
 
+    fn verify_restore_mut(&mut self, who: Protagonist) -> &mut Option<u64> {
+        match who {
+            Protagonist::Jason => &mut self.verify_restore_jason,
+            Protagonist::Lucia => &mut self.verify_restore_lucia,
+        }
+    }
+
     fn schedule_restore(&mut self, who: Protagonist, delay_ms: u64) {
         let at = self.tick_ms.saturating_add(delay_ms);
         *self.pending_restore_mut(who) = Some(at);
+        *self.verify_restore_mut(who) = Some(at.saturating_add(VERIFY_RESTORE_EXTRA_MS));
     }
 
     fn load_settings(&mut self, g: &Game<'_>) {
@@ -171,11 +192,13 @@ impl State {
         for who in [Protagonist::Jason, Protagonist::Lucia] {
             if let Ok(text) = g.read_mod_text(who.file_name()) {
                 let parsed = parse_loadout_toml(who, &text);
-                let count = parsed.len();
+                let w_count = parsed.len();
+                let b_count = parsed.bag_len();
                 *self.bank.get_mut(who) = parsed;
                 viper::log!(
-                    "persistent-weapons: loaded {} saved weapon(s) for {}",
-                    count,
+                    "persistent-weapons: loaded {} weapon(s) and {} stash bag(s) for {}",
+                    w_count,
+                    b_count,
                     who.display_name()
                 );
             }
@@ -291,12 +314,10 @@ fn snapshot_live_weapons(g: &Game<'_>) -> Result<Vec<SavedWeapon>> {
     Ok(out)
 }
 
-/// Restores missing stackable loot inside an already-carried stash bag (experimental, opt-in).
+/// Restores missing carried stash bags and verified `BAG_LOOT_SLOT` loot stacks via safe
+/// one-shot `Ped::give_item` transactions (strictly excluding `CURRENCY_CASH` `0x7C407083`).
 ///
-/// IMPORTANT: Never calls `Ped::give_item` on bag container hashes (`0x0F8B3AA4`/`0x8C703474`) or
-/// `CURRENCY_CASH` (`0x7C407083`), because `Inventory_AddItemsChecked` is only for stackable items
-/// and calling it on container entities or cash can wedge RAGE9 pickup transactions.
-/// Returns `(0, loot_items_scheduled)`.
+/// Returns `(bags_requested, loot_items_scheduled)`.
 fn restore_stash_bags_for(
     g: &Game<'_>,
     st: &State,
@@ -311,46 +332,100 @@ fn restore_stash_bags_for(
     if saved.stash_bags.is_empty() {
         return (0, 0);
     }
+    let Ok(me) = g.player() else {
+        return (0, 0);
+    };
 
     let live_bags = snapshot_carried_stash_bags(g, who);
-    // Only restore bag loot when the player actually carries a live stash bag container.
-    if live_bags.is_empty() {
-        return (0, 0);
-    }
-
     let diff = compute_bag_restore_diff(saved, &live_bags);
-    if diff.missing_loot.is_empty() {
+    if diff.missing_bags.is_empty() && diff.missing_loot.is_empty() {
+        viper::log!(
+            "persistent-weapons: {} already carries all {} saved stash bag(s)",
+            who.display_name(),
+            saved.stash_bags.len()
+        );
         return (0, 0);
     }
 
-    let loot_planned = diff.missing_loot.len() as u32;
-    let loot_items = diff.missing_loot;
-    g.after(200, move |g| {
-        let Ok(me) = g.player() else {
-            return Ok(());
-        };
-        if me.entity().address() != ped_addr || me.entity().slot() != ped_slot {
-            return Ok(());
+    let mut bags_requested = 0u32;
+    let mut requested_hashes: Vec<u32> = Vec::new();
+    for bag in &diff.missing_bags {
+        if bag.hash == 0 || bag.hash == model::CURRENCY_CASH_HASH {
+            continue;
         }
-        for &(hash, delta) in &loot_items {
-            if !model::is_safe_bag_loot_item(hash) {
-                continue;
-            }
-            let count = delta.min(MAX_ITEM_GIVE_COUNT);
-            if count == 0 {
-                continue;
-            }
-            if let Err(e) = me.give_item(Item::from_hash(hash), count) {
+        let item = Item::from_hash(bag.hash);
+        let cur = me.item_count(item).unwrap_or(0);
+        if cur > 0 {
+            viper::log!(
+                "persistent-weapons: stash bag 0x{:08X} already in inventory (count={cur})",
+                bag.hash
+            );
+            continue;
+        }
+        match me.give_item(item, 1) {
+            Ok(()) => {
+                bags_requested += 1;
+                requested_hashes.push(bag.hash);
                 viper::log!(
-                    "persistent-weapons: stash bag loot 0x{:08X} x{count} skipped: {e}",
-                    hash
+                    "persistent-weapons: requested carried stash bag 0x{:08X} ('{}') for {}",
+                    bag.hash,
+                    bag.name,
+                    who.display_name()
+                );
+            }
+            Err(e) => {
+                viper::log!(
+                    "persistent-weapons: stash bag 0x{:08X} ('{}') refused by inventory: {e}",
+                    bag.hash,
+                    bag.name
                 );
             }
         }
-        Ok(())
-    });
+    }
 
-    (0, loot_planned)
+    let loot_planned = diff.missing_loot.len() as u32;
+    if !requested_hashes.is_empty() || !diff.missing_loot.is_empty() {
+        let loot_items = diff.missing_loot;
+        let who_name = who.display_name();
+        let delay = if bags_requested > 0 {
+            BAG_SETTLE_DELAY_MS
+        } else {
+            200
+        };
+        g.after(delay, move |g| {
+            let Ok(me) = g.player() else {
+                return Ok(());
+            };
+            if me.entity().address() != ped_addr || me.entity().slot() != ped_slot {
+                return Ok(());
+            }
+            for &bag_hash in &requested_hashes {
+                let settled = me.item_count(Item::from_hash(bag_hash)).unwrap_or(0);
+                viper::log!(
+                    "persistent-weapons: stash bag 0x{:08X} post-settle count={settled} for {who_name}",
+                    bag_hash
+                );
+            }
+            for &(hash, delta) in &loot_items {
+                if !model::is_safe_bag_loot_item(hash) {
+                    continue;
+                }
+                let count = delta.min(MAX_ITEM_GIVE_COUNT);
+                if count == 0 {
+                    continue;
+                }
+                if let Err(e) = me.give_item(Item::from_hash(hash), count) {
+                    viper::log!(
+                        "persistent-weapons: stash bag loot 0x{:08X} x{count} skipped: {e}",
+                        hash
+                    );
+                }
+            }
+            Ok(())
+        });
+    }
+
+    (bags_requested, loot_planned)
 }
 
 /// Starts a streaming-safe restore job for `who` by diffing saved vs live inventory.
@@ -700,9 +775,22 @@ fn tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         return Ok(Flow::Continue);
     };
 
-    // Detect protagonist change (e.g. character switch) if no event fired yet.
-    if st.active_protagonist != Some(who) {
+    // Detect protagonist change OR in-game save reload (same protagonist, new ped address/slot).
+    let ped_id = (ped_addr, ped_slot);
+    if st.active_protagonist != Some(who) || st.last_ped != Some(ped_id) {
+        let reason = if st.active_protagonist != Some(who) {
+            "protagonist change"
+        } else {
+            "save reload / ped respawn"
+        };
+        viper::log!(
+            "persistent-weapons: detected {reason} -> {} (ped=0x{:X} slot={})",
+            who.display_name(),
+            ped_addr,
+            ped_slot
+        );
         st.active_protagonist = Some(who);
+        st.last_ped = Some(ped_id);
         if st.config.auto_restore && st.config.persist_enabled_for(who) {
             let delay = st.config.restore_delay_ms;
             st.schedule_restore(who, delay);
@@ -715,7 +803,7 @@ fn tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         return Ok(Flow::Continue);
     }
 
-    // 4. Trigger pending post-load/post-spawn auto-restore once settle delay elapses.
+    // 4. Trigger pending post-load/post-spawn auto-restore (Pass 1) once settle delay elapses.
     if let Some(ready_at) = *st.pending_restore_mut(who) {
         if now >= ready_at {
             *st.pending_restore_mut(who) = None;
@@ -730,8 +818,26 @@ fn tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
                 }
             }
         }
-        // Do not overwrite saved loadout while auto-restore is still pending!
+        // Do not overwrite saved loadout while Pass 1 auto-restore is still pending!
         return Ok(Flow::Continue);
+    }
+
+    // 4b. Post-reload verification pass (Pass 2): if save-load scripts cleared weapons/bags right
+    // after Pass 1, this catches and restores them cleanly; if Pass 1 stuck, diff is empty (no-op).
+    if let Some(verify_at) = *st.verify_restore_mut(who) {
+        if now >= verify_at {
+            *st.verify_restore_mut(who) = None;
+            if st.config.auto_restore && st.config.persist_enabled_for(who) {
+                if let Err(e) = begin_restore_job(g, &mut st, who, ped_addr, ped_slot, false) {
+                    viper::log!(
+                        "persistent-weapons: verify-restore error for {}: {e}",
+                        who.display_name()
+                    );
+                } else {
+                    step_restore_job(g, &mut st, who, ped_addr, ped_slot);
+                }
+            }
+        }
     }
 
     // 5. Continuous watcher: merge any newly picked-up weapons, ammo changes, or carried stash bags.
@@ -798,8 +904,8 @@ impl PersistentWeaponsMenu {
                 .description("Track and persist Jason's picked-up and carried weapons (jason_weapons.toml)"),
             Row::toggle("Persist Lucia's Weapons", st.config.persist_lucia)
                 .description("Track and persist Lucia's picked-up and carried weapons (lucia_weapons.toml)"),
-            Row::toggle("Stash Bag Loot Sync (Experimental)", st.config.persist_stash_bags)
-                .description("Opt-in: tops up lost loot inside an already-carried stash bag (never touches cash or bag containers)"),
+            Row::toggle("Persist Carried Stash Bags", st.config.persist_stash_bags)
+                .description("Track and restore carried duffel/stash bags & verified bag loot across save reloads/crashes (never touches cash)"),
             Row::toggle("Restore Ammo Counts", st.config.restore_ammo)
                 .description("Top up restored weapons to their saved round count (never reduces ammo)"),
             Row::toggle("On-Screen Notifications", st.config.notify)

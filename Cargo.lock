@@ -23,7 +23,7 @@ source = "git+https://github.com/viper-community/viper?rev=4e6f1473ef2384a24f3f5
 
 [[package]]
 name = "viper-persistent-weapons"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "viper",
  "viper-rt",

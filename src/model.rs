@@ -11,6 +11,14 @@ pub const CURRENCY_CASH_HASH: u32 = 0x7C40_7083;
 /// Known carried duffel / stash bag container hashes (container items, NOT stackable consumables).
 pub const KNOWN_STASH_BAG_HASHES: &[u32] = &[0x0F8B_3AA4, 0x8C70_3474];
 
+/// Returns `true` if a non-weapon, non-cash item's display name looks like a carried stash/duffel bag.
+pub fn is_stash_bag_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("duffel")
+        || lower.contains("duffle")
+        || lower.contains("stash bag")
+        || lower.contains("loot bag")
+}
 /// Returns `true` if `hash` is a safe stackable bag-loot item (never cash, weapons, or bag containers).
 #[inline]
 pub fn is_safe_bag_loot_item(hash: u32) -> bool {
@@ -118,7 +126,7 @@ impl Default for ModConfig {
             auto_restore: true,
             persist_jason: true,
             persist_lucia: true,
-            persist_stash_bags: false,
+            persist_stash_bags: true,
             restore_ammo: true,
             notify: true,
             debounce_ms: DEFAULT_DEBOUNCE_MS,
@@ -1120,6 +1128,10 @@ mod tests {
         let saved = SavedLoadout::empty(Protagonist::Jason);
         assert!(compute_restore_diff(&saved, &[], true).is_empty());
         assert!(compute_bag_restore_diff(&saved, &[]).is_empty());
+        assert!(is_stash_bag_name("Duffel Bag"));
+        assert!(is_stash_bag_name("Robbery Stash Bag"));
+        assert!(!is_stash_bag_name("Body Armor"));
+        assert!(!is_stash_bag_name("Cash"));
     }
 
     #[test]
